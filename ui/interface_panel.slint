@@ -153,7 +153,7 @@ component SchemeRow inherits Rectangle {
     border-radius: 6px;
     border-width: root.current ? 1px : 0px;
     border-color: Theme.accent;
-    background: root.current ? Theme.accent.with-alpha(0.10) : (ta.has-hover ? Theme.bg-hover : transparent);
+    background: root.current ? Theme.select-wash(0.10) : (ta.has-hover ? Theme.bg-hover : transparent);
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
@@ -242,7 +242,7 @@ component ModeChip inherits Rectangle {
     border-radius: 6px;
     border-width: 1px;
     border-color: root.selected ? Theme.accent : Theme.border-subtle;
-    background: root.selected ? Theme.accent.with-alpha(0.12) : (ta.has-hover ? Theme.bg-hover : transparent);
+    background: root.selected ? Theme.select-wash(0.12) : (ta.has-hover ? Theme.bg-hover : transparent);
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
     chip-row := HorizontalLayout {
         padding-left: 10px;
@@ -255,6 +255,13 @@ component ModeChip inherits Rectangle {
         Text { text: "· " + root.value; font-size: 12px * Theme.panel-font; color: Theme.text-muted;
                vertical-alignment: center; overflow: elide; max-width: 150px; }
     }
+}
+
+// Folders recorded for one agent launcher by the working-folder popup.
+export struct AgentFolderRecordInfo {
+    id: string,
+    name: string,
+    directories: [string],
 }
 
 // A user-defined agent launcher (#427).
@@ -272,6 +279,93 @@ export struct CustomShellInfo {
     program: string,
     args: string,
     directory: string,
+}
+
+// A built-in or detected shell / agent CLI in Settings (#612). The user can
+// edit it or remove it (`hidden`); `edited` marks a changed one.
+export struct BuiltinLauncherInfo {
+    id: string,
+    name: string,
+    detail: string,
+    hidden: bool,
+    edited: bool,
+}
+
+// One built-in or detected launcher in Settings (#612): edit or remove it,
+// or restore it once removed. A removed one stays listed, greyed out.
+component BuiltinLauncherRow inherits Rectangle {
+    in property <BuiltinLauncherInfo> item;
+    in property <bool> lang-en;
+    callback edit();
+    callback set-hidden(bool);
+    height: 54px;
+    border-radius: Theme.radius-sm;
+    background: Theme.bg-elevated;
+    HorizontalLayout {
+        padding-left: 10px; padding-right: 8px; spacing: 8px;
+        VerticalLayout {
+            horizontal-stretch: 1; alignment: center;
+            Text {
+                text: root.item.name
+                    + (root.item.edited ? (root.lang-en ? "  ·  edited" : "  ·  已修改") : "")
+                    + (root.item.hidden ? (root.lang-en ? "  ·  removed" : "  ·  已删除") : "");
+                color: root.item.hidden ? Theme.text-muted : Theme.text-primary;
+                font-size: 13px * Theme.panel-font;
+                overflow: elide;
+            }
+            Text {
+                text: root.item.detail;
+                color: Theme.text-muted; font-size: 11px * Theme.panel-font; overflow: elide;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                spacing: 8px;
+                if !root.item.hidden : GhostButton {
+                    text: root.lang-en ? "Edit" : "编辑";
+                    clicked => { root.edit(); }
+                }
+                if !root.item.hidden : GhostButton {
+                    text: root.lang-en ? "Remove" : "删除";
+                    clicked => { root.set-hidden(true); }
+                }
+                if root.item.hidden : GhostButton {
+                    text: root.lang-en ? "Restore" : "恢复";
+                    clicked => { root.set-hidden(false); }
+                }
+            }
+        }
+    }
+}
+
+// A saved SSH login in Settings › Credentials (#526). Secrets never leave Rust.
+export struct CredentialInfo {
+    id: string,
+    name: string,
+    summary: string,   // "root · password"
+    usage: int,        // sessions that log in with it
+}
+
+// One choice of the credential form's authentication selector.
+component AuthChoice inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    callback clicked();
+    height: 30px;
+    horizontal-stretch: 1;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.selected ? Theme.accent : Theme.border-subtle;
+    background: root.selected ? Theme.select-wash(0.12) : (auth-ta.has-hover ? Theme.bg-hover : Theme.bg-elevated);
+    auth-ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    Text {
+        text: root.label;
+        color: root.selected ? Theme.text-primary : Theme.text-secondary;
+        font-size: 12px * Theme.panel-font;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
 }
 
 // One left-nav row (icon + label).
@@ -307,12 +401,53 @@ component SectionHeader inherits Text {
     vertical-alignment: center;
 }
 
+// One settings-search result (Rust fills these from an index of this file).
+export struct SettingsHit {
+    page: string,        // ifd-page id to open
+    page-title: string,  // nav title, in the current language
+    label: string,       // row / section / page label
+    detail: string,      // row description ("" if none)
+    focus: string,       // SettingRow label to scroll to + highlight ("" = top)
+}
+
+// Search → row hand-off: the panel sets `label` (and bumps `request`) when a
+// result is opened; the matching SettingRow highlights itself and, once laid
+// out, reports its absolute y so the panel can scroll it into view.
+global SettingsFocus {
+    in-out property <string> label;
+    in-out property <int> request;
+    in-out property <length> target-y;
+    in-out property <int> reported;
+}
+
 // A settings row: label (+ optional description) on the left, a control slot on
 // the right via @children. Right-aligned and vertically centered.
 component SettingRow inherits Rectangle {
     in property <string> label;
     in property <string> desc;
     in property <bool> show-divider: true;
+    // Settings search: highlight + scroll into view when this row was opened.
+    property <bool> search-hit: SettingsFocus.label != "" && root.label == SettingsFocus.label;
+    property <int> handled-request: -1;
+    // Drawn a little wider than the row so the text isn't flush with its edge.
+    Rectangle {
+        x: -8px;
+        width: parent.width + 16px;
+        height: parent.height;
+        border-radius: 6px;
+        background: root.search-hit ? Theme.select-wash(0.16) : transparent;
+        animate background { duration: 250ms; }
+    }
+    Timer {
+        // A short delay so the freshly opened page has its final layout.
+        interval: 40ms;
+        running: root.search-hit && root.handled-request != SettingsFocus.request;
+        triggered => {
+            root.handled-request = SettingsFocus.request;
+            SettingsFocus.target-y = root.absolute-position.y;
+            SettingsFocus.reported = SettingsFocus.request;
+        }
+    }
     VerticalLayout {
         HorizontalLayout {
             spacing: 14px;
@@ -515,7 +650,7 @@ component CursorColorInput inherits Rectangle {
         width: 210px;
         height: 160px;
         Rectangle {
-            background: Theme.popup-bg;
+            background: Theme.menu-bg;
             border-radius: 8px;
             border-width: 1px;
             border-color: Theme.border-strong;
@@ -638,7 +773,7 @@ component ColorThemePicker inherits Rectangle {
         width: root.width;
         height: min(root.items.length * 28px + 10px, 360px);
         Rectangle {
-            background: Theme.popup-bg;
+            background: Theme.menu-bg;
             border-radius: 8px;
             border-width: 1px;
             border-color: Theme.border-strong;
@@ -727,6 +862,10 @@ component WallpaperSwatch inherits Rectangle {
 export component InterfacePanel inherits Rectangle {
     in property <bool> lang-en;
     in property <bool> is-windows;
+    // Light / dark preference (#646): "system" follows the OS appearance,
+    // "light" / "dark" pin one.
+    in-out property <string> theme-pref: "system";
+    callback set-theme-pref(string);
     in-out property <string> renderer-mode: "software";
     in property <[string]> term-fonts;
     in property <string> term-font-family;
@@ -744,7 +883,13 @@ export component InterfacePanel inherits Rectangle {
     in property <float> ui-scale;
     in-out property <bool> sftp-follow-cd;
     in-out property <bool> editor-embedded;
+    // Settings › SFTP › External editor (#553); empty = OS default app.
+    in-out property <string> external-editor;
+    in-out property <string> external-editor-args;
+    in property <bool> is-mac;
     in-out property <bool> collapse-sidebar-default;
+    in-out property <bool> auto-collapse-home: false;
+    callback set-auto-collapse-home(bool);
     in-out property <bool> collapse-sftp-default;
     in-out property <bool> sync-upload-enabled;
     in-out property <bool> webdav-enabled;
@@ -754,13 +899,34 @@ export component InterfacePanel inherits Rectangle {
     in-out property <string> webdav-remote-path;
     in-out property <bool> webdav-accept-invalid-certs;
     in-out property <string> webdav-status;
+    // Backup & restore (#604). Rust fills the inventory / preview text.
+    in-out property <bool> backup-connections: true;
+    in-out property <bool> backup-credentials: true;
+    in-out property <bool> backup-quick: true;
+    in-out property <bool> backup-prefs: true;
+    in-out property <bool> backup-secrets: false;
+    in-out property <string> backup-passphrase;
+    in-out property <string> backup-passphrase2;
+    in-out property <string> backup-inventory;
+    in-out property <string> backup-status;
+    in-out property <bool> backup-busy;
+    in-out property <bool> restore-loaded;
+    in-out property <bool> restore-locked;
+    in-out property <string> restore-passphrase;
+    in-out property <string> restore-preview;
+    in-out property <int> restore-conflicts;
+    in-out property <bool> restore-overwrite;
+    property <bool> restore-confirming: false;
     in-out property <bool> download-always-ask;
+    in-out property <bool> download-resume;
     in-out property <bool> session-log-enabled;
     in property <string> session-log-dir;
     in property <bool> session-log-dir-custom;
     in-out property <bool> paste-confirm-enabled: true;
     in-out property <bool> right-click-copy: false;
+    in-out property <bool> osc52-clipboard: true;   // #605
     in-out property <bool> extra-paste-shortcuts-enabled: true;
+    in-out property <bool> prompt-hint-enabled: true;
     // SSH keepalive (Settings › Connection, #515).
     in-out property <bool> ssh-keepalive-enabled: true;
     in-out property <int> ssh-keepalive-interval: 30;
@@ -795,11 +961,23 @@ export component InterfacePanel inherits Rectangle {
     in-out property <bool> mcp-use-saved-credentials: true;
     in-out property <bool> mcp-allow-commands: true;
     in-out property <bool> mcp-allow-file-transfers: true;
+    // #614: elevation stays off until the user opts in; auditing starts on.
+    in-out property <bool> mcp-allow-sudo: false;
+    in-out property <bool> mcp-audit-enabled: true;
     // Ready-to-paste MCP client entry with this executable's path (Rust).
     in property <string> mcp-config-json;
     callback copy-text(string);
     property <bool> mcp-json-copied: false;
-    in-out property <float> wallpaper-overlay;   // frosted-panel opacity 0.30-1.00
+    // Background opacity shared by every page/window (0 = wallpaper fully
+    // visible, 1 = fully covered); the slider below shows it as transparency.
+    in-out property <float> wallpaper-overlay;
+    // Pin dialogs/menus/editors to an opaque surface over a wallpaper.
+    in-out property <bool> opaque-popups;
+    callback set-opaque-popups(bool);
+    // Panel layout style: false = rounded floating cards with gaps, true =
+    // square flush panels divided by 1px lines.
+    in property <bool> flat-panels;
+    callback set-flat-panels(bool);
     // Active wallpaper id: "" / "builtin:light" / "builtin:dark" / a file path.
     in property <string> current-wallpaper;
     in property <string> custom-wallpaper-name;   // basename for the file row
@@ -808,6 +986,7 @@ export component InterfacePanel inherits Rectangle {
     in property <string> color-theme: "default";
     in-out property <string> color-theme-custom: "#4A90E2";
     in property <bool> immersive-colors: true;
+    in property <bool> wallpaper-frost: false;     // display mode: frosted glass (true) / transparency
     callback set-color-theme(string);
     callback set-color-theme-custom(string) -> bool;
     // Terminal colours page: one scheme for dark mode, one for light.
@@ -825,6 +1004,7 @@ export component InterfacePanel inherits Rectangle {
     callback import-term-scheme(bool);
     callback remove-term-scheme(string);
     callback set-immersive-colors(bool);
+    callback set-wallpaper-frost(bool);
     in property <[WslProfileInfo]> wsl-profiles;
     in-out property <string> wsl-new-name: "WSL";
     in-out property <string> wsl-new-distribution;
@@ -834,17 +1014,75 @@ export component InterfacePanel inherits Rectangle {
     // bar's launch menu (#427).
     in property <string> start-page: "font";
     property <string> ifd-page: root.start-page;
+
+    // --- Settings search ----------------------------------------------------
+    // Rust searches an index built from this file (labels, descriptions,
+    // section headers, option text — both languages).
+    callback search-settings(string /* query */, bool /* lang-en */) -> [SettingsHit];
+    property <string> settings-query;
+    property <[SettingsHit]> settings-hits;
+    function run-settings-search(q: string) {
+        root.settings-query = q;
+        root.settings-hits = q == "" ? [] : root.search-settings(q, root.lang-en);
+    }
+    function open-settings-hit(h: SettingsHit) {
+        search-box.text = "";
+        root.run-settings-search("");
+        root.ifd-page = h.page;
+        settings-scroll.content-y = 0;
+        SettingsFocus.request += 1;
+        SettingsFocus.label = h.focus;
+    }
+    // A matching row reported its position → scroll it ~24px below the top.
+    property <int> focus-reported: SettingsFocus.reported;
+    changed focus-reported => {
+        let delta = SettingsFocus.target-y - settings-scroll.absolute-position.y - 24px;
+        settings-scroll.content-y = max(
+            min(0px, settings-scroll.content-y - delta),
+            min(0px, settings-scroll.visible-height - settings-scroll.content-height));
+    }
+    // Fade the highlight out after a moment.
+    Timer {
+        interval: 2200ms;
+        running: SettingsFocus.label != "";
+        triggered => { SettingsFocus.label = ""; }
+    }
     in property <[CustomAgentInfo]> custom-agents;
+    // Folder every agent launcher starts in (#629). Empty = the user's home,
+    // which is what a shell opens in on its own.
+    in property <string> agent-directory;
+    // Folders the launch popup recorded per agent; the same store feeds the
+    // popup, so pruning here updates the popup and vice versa.
+    in property <[AgentFolderRecordInfo]> agent-folder-records;
     in-out property <string> agent-new-name;
     in-out property <string> agent-new-command;
     in-out property <string> agent-new-directory;
     // Settings › Local shells (#533, #538).
     in property <[CustomShellInfo]> custom-shells;
-    in property <string> detected-shells;
+    // Built-in and detected launchers, editable (#612). `*-edit-id` is the
+    // launcher in the form ("" while adding); `*-edit-builtin` marks a
+    // built-in one, whose blank fields mean "the default".
+    in property <[BuiltinLauncherInfo]> builtin-shells;
+    in property <[BuiltinLauncherInfo]> builtin-agents;
+    in-out property <string> shell-edit-id;
+    in-out property <bool> shell-edit-builtin;
+    in-out property <string> agent-edit-id;
+    in-out property <bool> agent-edit-builtin;
+    in property <bool> launchers-scanning;
     in-out property <string> shell-new-name;
     in-out property <string> shell-new-program;
     in-out property <string> shell-new-args;
     in-out property <string> shell-new-directory;
+    // Settings › Credentials (#526). `cred-edit-id` is "" while adding.
+    in property <[CredentialInfo]> credentials;
+    in-out property <string> cred-edit-id;
+    in-out property <string> cred-new-name;
+    in-out property <string> cred-new-user;
+    in-out property <string> cred-new-auth: "password";
+    in-out property <string> cred-new-password;
+    in-out property <string> cred-new-key-path;
+    in-out property <string> cred-status;
+    property <string> cred-confirm-remove;
     property <string> new-rule-pattern;
     property <bool> new-rule-regex;
     property <bool> new-rule-case-sensitive;
@@ -872,26 +1110,39 @@ export component InterfacePanel inherits Rectangle {
     callback set-renderer-mode(string);
     callback set-sftp-follow-cd(bool);
     callback set-editor-embedded(bool);
+    callback set-external-editor(string /* program */, string /* args */);
+    callback pick-external-editor();
     callback set-collapse-sidebar-default(bool);
     callback set-collapse-sftp-default(bool);
     callback set-sync-upload-enabled(bool);
     callback save-webdav-settings(bool, string, string, string, string, bool);
     callback webdav-upload();
     callback webdav-download();
+    callback backup-page-opened();
+    callback backup-export-file();
+    callback backup-export-webdav();
+    callback restore-open-file();
+    callback restore-from-webdav();
+    callback restore-unlock();
+    callback restore-apply(bool);
+    callback restore-cancel();
     callback set-download-always-ask(bool);
+    callback set-download-resume(bool);
     callback set-session-log-enabled(bool);
     callback pick-session-log-dir();
     callback reset-session-log-dir();
     callback open-session-log-dir();
     callback set-paste-confirm-enabled(bool);
     callback set-right-click-copy(bool);
+    callback set-osc52-clipboard(bool);
     callback set-extra-paste-shortcuts-enabled(bool);
+    callback set-prompt-hint-enabled(bool);
     callback set-ssh-keepalive(bool /* enabled */, int /* interval s */, int /* max missed */);
     callback set-zen-mode(bool);
     callback set-welcome-as-sidebar(bool);
     callback set-quick-commands-as-sidebar(bool);
     callback set-update-check-enabled(bool);   // startup new-version check (#184)
-    callback set-mcp-permissions(bool, bool, bool, bool);
+    callback set-mcp-permissions(bool, bool, bool, bool, bool, bool);
     callback persist-wallpaper-overlay(float);   // save the overlay opacity
     callback set-wallpaper(string);    // none / builtin selection
     callback pick-wallpaper-file();    // open the OS file dialog (Rust)
@@ -901,10 +1152,28 @@ export component InterfacePanel inherits Rectangle {
     callback add-custom-agent(string /* name */, string /* command */, string /* directory */);
     callback remove-custom-agent(string /* id */);
     callback pick-agent-directory();
+    callback pick-agent-default-directory();
+    callback clear-agent-default-directory();
+    callback remove-agent-folder-record(string /* id */, string /* directory */);
+    callback clear-agent-folder-records(string /* id */);
     callback add-custom-shell(string /* name */, string /* program */, string /* args */, string /* directory */);
     callback remove-custom-shell(string /* id */);
+    // #612: any launcher (built-in, detected or custom) into its form; save
+    // the form over a launcher; remove / restore a built-in one; and forget
+    // every change of a page ("shells" | "agents") and detect again.
+    callback edit-launcher(string /* id */);
+    callback update-shell(string /* id */, string /* name */, string /* program */, string /* args */, string /* directory */);
+    callback update-agent(string /* id */, string /* name */, string /* command */, string /* directory */);
+    callback set-launcher-hidden(string /* id */, bool /* hidden */);
+    callback reset-launchers(string /* kind */);
     callback pick-shell-program();
     callback pick-shell-directory();
+    callback save-credential(string /* id */, string /* name */, string /* user */,
+        string /* auth */, string /* password */, string /* key path */);
+    callback edit-credential(string /* id */);
+    callback cancel-credential-edit();
+    callback remove-credential(string /* id */);
+    callback pick-credential-key();
 
     HorizontalLayout {
         // --- Left nav ------------------------------------------------------
@@ -917,14 +1186,56 @@ export component InterfacePanel inherits Rectangle {
                 x: parent.width - 1px; width: 1px; height: parent.height;
                 background: Theme.border-subtle;
             }
+            // Settings search box (searches every page; see search-settings).
+            search-box := LineEdit {
+                x: 10px;
+                y: 10px;
+                width: parent.width - 21px;
+                height: 30px;
+                font-size: 12px * Theme.panel-font;
+                placeholder-text: root.lang-en ? "Search settings…" : "搜索设置…";
+                edited(text) => { root.run-settings-search(text); }
+                // Enter opens the top result.
+                accepted(text) => {
+                    if (root.settings-hits.length > 0) {
+                        root.open-settings-hit(root.settings-hits[0]);
+                    }
+                }
+            }
+            if root.settings-query != "" : Rectangle {
+                // Clear (×) inside the box's right edge.
+                x: search-box.x + search-box.width - 26px;
+                y: search-box.y + 4px;
+                width: 22px;
+                height: 22px;
+                border-radius: 11px;
+                background: clear-ta.has-hover ? Theme.bg-hover : transparent;
+                Text {
+                    text: "\u{E5CD}";
+                    font-family: "Material Icons";
+                    font-size: 14px;
+                    color: Theme.text-secondary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                clear-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        search-box.text = "";
+                        root.run-settings-search("");
+                    }
+                }
+            }
             nav-scroll := ScrollView {
+                y: 44px;
                 width: 100%;
-                height: 100%;
+                height: parent.height - 44px;
                 content-width: self.visible-width;
                 content-height: max(self.visible-height, nav-items.preferred-height);
                 nav-items := VerticalLayout {
                     width: nav-scroll.visible-width;
                     padding: 10px;
+                    padding-top: 2px;
                     spacing: 2px;
                     alignment: start;
                 NavItem {
@@ -963,6 +1274,11 @@ export component InterfacePanel inherits Rectangle {
                     clicked => { root.ifd-page = "connection"; }
                 }
                 NavItem {
+                    icon: "\u{E0DA}"; label: root.lang-en ? "Credentials" : "认证管理";
+                    active: root.ifd-page == "credentials";
+                    clicked => { root.ifd-page = "credentials"; }
+                }
+                NavItem {
                     icon: "\u{E2C7}"; label: "SFTP";
                     active: root.ifd-page == "sftp";
                     clicked => { root.ifd-page = "sftp"; }
@@ -998,6 +1314,11 @@ export component InterfacePanel inherits Rectangle {
                     clicked => { root.ifd-page = "webdav"; }
                 }
                 NavItem {
+                    icon: "\u{E8BA}"; label: root.lang-en ? "Backup & restore" : "备份与恢复";
+                    active: root.ifd-page == "backup";
+                    clicked => { root.ifd-page = "backup"; root.backup-page-opened(); }
+                }
+                NavItem {
                     icon: "\u{E2C4}"; label: root.lang-en ? "Download" : "下载";
                     active: root.ifd-page == "download";
                     clicked => { root.ifd-page = "download"; }
@@ -1028,20 +1349,100 @@ export component InterfacePanel inherits Rectangle {
             // wallpaper-opacity slider (items 6/7).
             background: transparent;
 
-            settings-scroll := ScrollView {
+            // --- Settings search results (replace the page while typing) ---
+            if root.settings-query != "" : results-scroll := ScrollView {
                 width: 100%;
                 height: 100%;
                 content-width: self.visible-width;
-                content-height: max(self.visible-height, settings-pages.preferred-height);
+                content-height: max(self.visible-height, results-list.preferred-height);
+                results-list := VerticalLayout {
+                    width: results-scroll.visible-width;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 12px;
+                    padding-bottom: 16px;
+                    spacing: 2px;
+                    alignment: start;
+                    SectionHeader {
+                        height: 24px;
+                        text: root.settings-hits.length == 0
+                            ? (root.lang-en ? "NO MATCHING SETTINGS" : "没有匹配的设置")
+                            : (root.lang-en ? "\{root.settings-hits.length} RESULTS" : "\{root.settings-hits.length} 个结果");
+                    }
+                    for hit in root.settings-hits : Rectangle {
+                        height: hit-col.preferred-height;
+                        border-radius: 6px;
+                        background: hit-ta.has-hover ? Theme.bg-hover : transparent;
+                        hit-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.open-settings-hit(hit); }
+                        }
+                        hit-col := VerticalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            padding-top: 7px;
+                            padding-bottom: 7px;
+                            spacing: 2px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: hit.label;
+                                    font-size: 13px * Theme.panel-font;
+                                    color: Theme.text-primary;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+                                // Which page it lives on.
+                                Rectangle {
+                                    width: page-chip.preferred-width + 14px;
+                                    height: 18px;
+                                    border-radius: 9px;
+                                    background: Theme.bg-active;
+                                    page-chip := Text {
+                                        text: hit.page-title;
+                                        font-size: 10px * Theme.panel-font;
+                                        color: Theme.text-secondary;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                            if hit.detail != "" : Text {
+                                text: hit.detail;
+                                font-size: 11px * Theme.panel-font;
+                                color: Theme.text-muted;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+
+            settings-scroll := ScrollView {
+                visible: root.settings-query == "";
+                width: 100%;
+                height: 100%;
+                content-width: self.visible-width;
+                // `settings-pages-end.y` reflects the true laid-out height
+                // after conditional pages wrap text at `visible-width`
+                // (Slint queries conditional sub-layouts without a cross-width
+                // constraint for `preferred-height`).
+                content-height: max(self.visible-height, settings-pages.preferred-height, settings-pages-end.y);
 
                 settings-pages := VerticalLayout {
+                    x: 0px;
+                    y: 0px;
                     width: settings-scroll.visible-width;
+                    height: self.preferred-height;
+                    alignment: start;
+                    spacing: 0px;
 
             // --- Font page ---------------------------------------------
             if root.ifd-page == "font" : VerticalLayout {
                 padding-left: 20px;
                 padding-right: 20px;
                 padding-top: 14px;
+                padding-bottom: 24px;
                 spacing: 0;
                 alignment: start;
 
@@ -1171,6 +1572,7 @@ export component InterfacePanel inherits Rectangle {
                 padding-left: 20px;
                 padding-right: 20px;
                 padding-top: 14px;
+                padding-bottom: 24px;
                 spacing: 0;
                 alignment: start;
 
@@ -1181,6 +1583,16 @@ export component InterfacePanel inherits Rectangle {
                     Switch {
                         on: root.right-click-copy;
                         toggled(v) => { root.right-click-copy = v; root.set-right-click-copy(v); }
+                    }
+                }
+                SettingRow {
+                    label: root.lang-en ? "Let remote programs copy to the clipboard" : "允许远程程序复制到剪贴板";
+                    desc: root.lang-en
+                        ? "tmux, Claude Code, Codex, Neovim and others copy over SSH with OSC 52. They can only write the clipboard, never read it. In tmux, set set-clipboard on."
+                        : "tmux、Claude Code、Codex、Neovim 等通过 OSC 52 在 SSH 中复制。远程程序只能写入剪贴板，不能读取。tmux 中请设置 set-clipboard on。";
+                    Switch {
+                        on: root.osc52-clipboard;
+                        toggled(v) => { root.osc52-clipboard = v; root.set-osc52-clipboard(v); }
                     }
                 }
                 SettingRow {
@@ -1196,10 +1608,19 @@ export component InterfacePanel inherits Rectangle {
                     label: root.lang-en ? "Additional paste shortcuts" : "额外粘贴快捷键";
                     desc: root.lang-en ? "Enable Ctrl+Alt+V, Shift+Insert, and middle-click paste."
                                        : "启用 Ctrl+Alt+V、Shift+Insert 和鼠标中键粘贴。";
-                    show-divider: false;
                     Switch {
                         on: root.extra-paste-shortcuts-enabled;
                         toggled(v) => { root.extra-paste-shortcuts-enabled = v; root.set-extra-paste-shortcuts-enabled(v); }
+                    }
+                }
+                SettingRow {
+                    label: root.lang-en ? "Terminal command hints" : "终端命令行提示";
+                    desc: root.lang-en ? "Show inline command completion popup under the shell prompt cursor."
+                                       : "在终端光标下方弹出命令行补全提示词列表。";
+                    show-divider: false;
+                    Switch {
+                        on: root.prompt-hint-enabled;
+                        toggled(v) => { root.prompt-hint-enabled = v; root.set-prompt-hint-enabled(v); }
                     }
                 }
             }
@@ -1209,6 +1630,7 @@ export component InterfacePanel inherits Rectangle {
                 padding-left: 20px;
                 padding-right: 20px;
                 padding-top: 14px;
+                padding-bottom: 24px;
                 spacing: 0;
                 alignment: start;
 
@@ -1393,7 +1815,7 @@ export component InterfacePanel inherits Rectangle {
                             background: rule.color == "yellow" ? Theme.warning
                                 : rule.color == "green" ? Theme.success
                                 : rule.color == "cyan" ? Theme.accent
-                                : rule.color == "magenta" ? #d670d6
+                                : rule.color == "magenta" ? Theme.magenta
                                 : rule.color == "gray" ? Theme.text-muted
                                 : Theme.danger;
                             vertical-stretch: 0;
@@ -1549,6 +1971,34 @@ export component InterfacePanel inherits Rectangle {
                 padding-bottom: 40px;
                 spacing: 0;
                 alignment: start;
+
+                SectionHeader { text: root.lang-en ? "APPEARANCE" : "外观"; height: 24px; }
+                SettingRow {
+                    label: root.lang-en ? "Light / dark" : "深浅模式";
+                    desc: root.lang-en
+                        ? "Follow the system appearance, or pin light / dark."
+                        : "跟随系统外观，或固定浅色 / 深色。";
+                    HorizontalLayout {
+                        width: 300px;
+                        spacing: 6px;
+                        AuthChoice {
+                            label: root.lang-en ? "System" : "跟随系统";
+                            selected: root.theme-pref == "system";
+                            clicked => { root.set-theme-pref("system"); }
+                        }
+                        AuthChoice {
+                            label: root.lang-en ? "Light" : "浅色";
+                            selected: root.theme-pref == "light";
+                            clicked => { root.set-theme-pref("light"); }
+                        }
+                        AuthChoice {
+                            label: root.lang-en ? "Dark" : "深色";
+                            selected: root.theme-pref == "dark";
+                            clicked => { root.set-theme-pref("dark"); }
+                        }
+                    }
+                }
+                Rectangle { height: 16px; }
 
                 SectionHeader { text: root.lang-en ? "COLOR THEME" : "配色主题"; height: 24px; }
                 SettingRow {
@@ -1789,22 +2239,56 @@ export component InterfacePanel inherits Rectangle {
                         toggled(v) => { root.set-immersive-colors(v); }
                     }
                 }
+                SettingRow {
+                    label: root.lang-en ? "Wallpaper display mode" : "壁纸显示模式";
+                    desc: root.lang-en
+                        ? "Transparency keeps the wallpaper sharp behind translucent panels. Frosted glass blurs it and tints it light or dark to match the theme, so bright wallpapers don't glare between panels. Switching mode sets wallpaper transparency to 20% (transparency) or 60% (frosted glass); adjust it below."
+                        : "透明：壁纸保持清晰，透过半透明面板显示。毛玻璃：将壁纸模糊，并按浅色 / 深色主题蒙上对应色调，避免亮色壁纸在面板间隙处过于刺眼。切换模式时，壁纸遮罩透明度会设为 20%（透明）或 60%（毛玻璃），之后可在下方调整。";
+                    show-divider: false;
+                    ComboBox {
+                        width: 150px;
+                        model: root.lang-en
+                            ? ["Frosted glass", "Transparency"]
+                            : ["毛玻璃", "透明"];
+                        current-index: root.wallpaper-frost ? 0 : 1;
+                        selected(v) => {
+                            let frost = v == "Frosted glass" || v == "毛玻璃";
+                            if (frost != root.wallpaper-frost) {
+                                root.set-wallpaper-frost(frost);
+                            }
+                        }
+                    }
+                }
 
+                
+                Rectangle { height: 16px; }
+                SectionHeader { text: root.lang-en ? "PANELS" : "面板"; height: 22px; }
+                SettingRow {
+                    label: root.lang-en ? "Flat panels" : "扁平面板";
+                    desc: root.lang-en
+                        ? "Off keeps the rounded cards separated by gaps. On removes the rounding and gaps, dividing the panels with thin lines."
+                        : "关闭时保留圆角卡片和卡片间隔；开启后取消圆角与间隔，改用细线分隔各个面板。";
+                    show-divider: false;
+                    Switch {
+                        on: root.flat-panels;
+                        toggled(v) => { root.set-flat-panels(v); }
+                    }
+                }
+                
                 Rectangle { height: 16px; }
                 SectionHeader { text: root.lang-en ? "OVERLAY" : "遮罩"; height: 22px; }
                 SettingRow {
                     label: root.lang-en ? "Wallpaper transparency" : "壁纸遮罩透明度";
                     desc: root.lang-en
-                        ? "How much the wallpaper shows through panels and the terminal (no effect without a wallpaper)."
-                        : "壁纸透过面板 / 终端背景的程度,越往右越透;没设壁纸时不生效。";
+                        ? "One setting for the whole UI: how much of the wallpaper shows through every page and window (main panels, terminal, SFTP, settings, system info, processes, editor). No effect without a wallpaper."
+                        : "全局统一设置：壁纸透过所有页面 / 窗口（主面板、终端、SFTP、设置页、系统信息、进程、编辑器）的程度，壁纸透出的强弱处处一致；没设壁纸时不生效。";
                     show-divider: false;
                     HorizontalLayout {
                         spacing: 8px;
                         Slider {
                             width: 150px;
                             minimum: 0;
-                            // Up to 70% transparency (overlay floor 0.30).
-                            maximum: 70;
+                            maximum: 100;
                             value: (1.0 - root.wallpaper-overlay) * 100;
                             changed(v) => { root.wallpaper-overlay = 1.0 - v / 100; }
                             released(v) => { root.persist-wallpaper-overlay(1.0 - v / 100); }
@@ -1818,6 +2302,17 @@ export component InterfacePanel inherits Rectangle {
                         }
                     }
                 }
+                SettingRow {
+                    label: root.lang-en ? "Opaque dialogs & menus" : "弹窗与菜单保持不透明";
+                    desc: root.lang-en
+                        ? "Dialogs, menus, dropdowns and editors follow the wallpaper transparency above, but always keep a readable glass base. Turn this on to make them fully solid if the wallpaper still makes their text hard to read."
+                        : "弹窗、菜单、下拉框和编辑器默认跟随上面的壁纸透明度，但始终保留一层可读的玻璃底色；若壁纸仍让文字难以辨认，可开启此项让它们完全实色。";
+                    show-divider: false;
+                    Switch {
+                        on: root.opaque-popups;
+                        toggled(v) => { root.set-opaque-popups(v); }
+                    }
+                }
             }
 
             // --- Renderer page (#280) ---------------------------------
@@ -1825,6 +2320,7 @@ export component InterfacePanel inherits Rectangle {
                 padding-left: 20px;
                 padding-right: 20px;
                 padding-top: 14px;
+                padding-bottom: 24px;
                 spacing: 0;
                 alignment: start;
 
@@ -1917,6 +2413,7 @@ export component InterfacePanel inherits Rectangle {
                 padding-left: 20px;
                 padding-right: 20px;
                 padding-top: 14px;
+                padding-bottom: 24px;
                 spacing: 0;
                 alignment: start;
 
@@ -1963,11 +2460,174 @@ export component InterfacePanel inherits Rectangle {
                 }
             }
 
+            // --- Credentials page (#526) --------------------------------
+            if root.ifd-page == "credentials" : VerticalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: 14px;
+                padding-bottom: 20px;
+                spacing: 8px;
+                alignment: start;
+                SectionHeader { text: root.lang-en ? "SAVED CREDENTIALS" : "已保存的认证"; height: 24px; }
+                Text {
+                    text: root.lang-en
+                        ? "Save a login once and pick it in any SSH session's editor. Changing the password here changes it for every session that uses it. Secrets are encrypted on disk like session passwords."
+                        : "登录信息只需保存一次，在任意 SSH 会话的编辑窗口中选择即可。在这里修改密码，所有使用它的会话都会同步更新。密码和私钥与会话密码一样加密保存。";
+                    color: Theme.text-muted;
+                    font-size: 11px * Theme.panel-font;
+                    wrap: word-wrap;
+                }
+                LabeledInput {
+                    label: root.lang-en ? "Name" : "名称";
+                    placeholder: root.lang-en ? "e.g. Lab servers (root)" : "例如：实验室服务器 (root)";
+                    value <=> root.cred-new-name;
+                }
+                LabeledInput {
+                    label: root.lang-en ? "Username" : "用户名";
+                    placeholder: "root";
+                    value <=> root.cred-new-user;
+                }
+                Text {
+                    text: root.lang-en ? "Authentication" : "认证方式";
+                    color: Theme.text-secondary;
+                    font-size: Theme.fs-sm;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    AuthChoice {
+                        label: root.lang-en ? "Password" : "密码";
+                        selected: root.cred-new-auth == "password";
+                        clicked => { root.cred-new-auth = "password"; }
+                    }
+                    AuthChoice {
+                        label: root.lang-en ? "Keyboard-interactive" : "键盘交互";
+                        selected: root.cred-new-auth == "keyboard-interactive";
+                        clicked => { root.cred-new-auth = "keyboard-interactive"; }
+                    }
+                    AuthChoice {
+                        label: root.lang-en ? "Private key" : "私钥";
+                        selected: root.cred-new-auth == "key";
+                        clicked => { root.cred-new-auth = "key"; }
+                    }
+                    AuthChoice {
+                        label: root.lang-en ? "SSH agent" : "SSH Agent";
+                        selected: root.cred-new-auth == "agent";
+                        clicked => { root.cred-new-auth = "agent"; }
+                    }
+                }
+                if root.cred-new-auth == "agent" : Text {
+                    text: root.lang-en
+                        ? "Uses a key from a running SSH agent (Bitwarden, 1Password, KeePassXC, OpenSSH agent). Nothing secret is saved here."
+                        : "使用正在运行的 SSH Agent（Bitwarden、1Password、KeePassXC、OpenSSH Agent）中的密钥，这里不保存任何密码或私钥。";
+                    color: Theme.text-muted;
+                    font-size: 11px * Theme.panel-font;
+                    wrap: word-wrap;
+                }
+                if root.cred-new-auth == "key" : HorizontalLayout {
+                    spacing: 8px;
+                    LabeledInput {
+                        horizontal-stretch: 1;
+                        label: root.lang-en ? "Private key file" : "私钥文件";
+                        placeholder: "~/.ssh/id_ed25519";
+                        value <=> root.cred-new-key-path;
+                    }
+                    VerticalLayout {
+                        alignment: end;
+                        GhostButton {
+                            text: root.lang-en ? "Browse…" : "选择文件…";
+                            clicked => { root.pick-credential-key(); }
+                        }
+                    }
+                }
+                if root.cred-new-auth != "agent" : LabeledInput {
+                    label: root.cred-new-auth == "key"
+                        ? (root.lang-en ? "Key passphrase" : "私钥密码")
+                        : (root.lang-en ? "Password" : "密码");
+                    placeholder: root.cred-edit-id != ""
+                        ? (root.lang-en ? "Leave blank to keep the current one" : "留空则保留原来的")
+                        : (root.cred-new-auth == "key"
+                            ? (root.lang-en ? "Leave blank if the key isn't encrypted" : "私钥未加密时留空")
+                            : (root.lang-en ? "Leave blank to be asked on connect" : "留空则在连接时询问"));
+                    password: true;
+                    value <=> root.cred-new-password;
+                }
+                if root.cred-status != "" : Text {
+                    text: root.cred-status;
+                    color: Theme.danger;
+                    font-size: 11px * Theme.panel-font;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    if root.cred-edit-id != "" : GhostButton {
+                        text: root.lang-en ? "Cancel" : "取消";
+                        clicked => { root.cancel-credential-edit(); }
+                    }
+                    PrimaryButton {
+                        text: root.cred-edit-id != ""
+                            ? (root.lang-en ? "Save changes" : "保存修改")
+                            : (root.lang-en ? "Add credential" : "添加认证");
+                        clicked => {
+                            root.save-credential(root.cred-edit-id, root.cred-new-name, root.cred-new-user,
+                                root.cred-new-auth, root.cred-new-password, root.cred-new-key-path);
+                        }
+                    }
+                }
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+                if root.credentials.length == 0 : Text {
+                    text: root.lang-en ? "No saved credentials yet." : "暂无已保存的认证。";
+                    color: Theme.text-muted;
+                    font-size: 11px * Theme.panel-font;
+                }
+                for cred in root.credentials : Rectangle {
+                    height: 54px;
+                    border-radius: Theme.radius-sm;
+                    border-width: root.cred-edit-id == cred.id ? 1px : 0px;
+                    border-color: Theme.accent;
+                    background: Theme.bg-elevated;
+                    HorizontalLayout {
+                        padding-left: 10px; padding-right: 8px; spacing: 8px;
+                        VerticalLayout {
+                            horizontal-stretch: 1; alignment: center;
+                            Text { text: cred.name; color: Theme.text-primary; font-size: 13px * Theme.panel-font; overflow: elide; }
+                            Text {
+                                text: root.cred-confirm-remove == cred.id && cred.usage > 0
+                                    ? (root.lang-en
+                                        ? "The " + cred.usage + " session(s) using it keep their own copy of the login."
+                                        : "使用它的 " + cred.usage + " 个会话会各自保留一份登录信息。")
+                                    : cred.summary + "  ·  " + (root.lang-en
+                                        ? (cred.usage == 1 ? "used by 1 session" : "used by " + cred.usage + " sessions")
+                                        : cred.usage + " 个会话在用");
+                                color: Theme.text-muted; font-size: 11px * Theme.panel-font; overflow: elide;
+                            }
+                        }
+                        if root.cred-confirm-remove != cred.id : GhostButton {
+                            text: root.lang-en ? "Edit" : "编辑";
+                            clicked => { root.cred-confirm-remove = ""; root.edit-credential(cred.id); }
+                        }
+                        if root.cred-confirm-remove != cred.id : GhostButton {
+                            text: root.lang-en ? "Remove" : "删除";
+                            clicked => { root.cred-confirm-remove = cred.id; }
+                        }
+                        if root.cred-confirm-remove == cred.id : GhostButton {
+                            text: root.lang-en ? "Keep" : "保留";
+                            clicked => { root.cred-confirm-remove = ""; }
+                        }
+                        if root.cred-confirm-remove == cred.id : PrimaryButton {
+                            text: root.lang-en ? "Delete" : "确认删除";
+                            clicked => { root.cred-confirm-remove = ""; root.remove-credential(cred.id); }
+                        }
+                    }
+                }
+            }
+
             // --- SFTP page ---------------------------------------------
             if root.ifd-page == "sftp" : VerticalLayout {
                 padding-left: 20px;
                 padding-right: 20px;
                 padding-top: 14px;
+                padding-bottom: 24px;
                 spacing: 0;
                 alignment: start;
                 SectionHeader { text: "SFTP"; height: 24px; }
@@ -1992,6 +2652,63 @@ export component InterfacePanel inherits Rectangle {
                         toggled(v) => { root.editor-embedded = v; root.set-editor-embedded(v); }
                     }
                 }
+                // External editor (#553), like Xshell / FinalShell.
+                VerticalLayout {
+                    padding-top: 14px;
+                    spacing: 8px;
+                    SectionHeader { text: root.lang-en ? "EXTERNAL EDITOR" : "外部编辑器"; height: 24px; }
+                    Text {
+                        text: root.lang-en
+                            ? "Used by \"Edit with external editor\". Leave it empty to use the system's default app for each file type (on Windows that can run .js / .vbs files instead of opening them)."
+                            : "用于「用外部编辑器编辑」。留空则按文件类型使用系统默认程序（Windows 下 .js / .vbs 等文件可能会被直接运行，而不是打开编辑）。";
+                        color: Theme.text-muted;
+                        font-size: 11px * Theme.panel-font;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LabeledInput {
+                            horizontal-stretch: 1;
+                            label: root.lang-en ? "Program" : "程序";
+                            placeholder: root.is-windows
+                                ? "C:\\Program Files\\Notepad++\\notepad++.exe"
+                                : (root.is-mac ? "/Applications/Visual Studio Code.app" : "/usr/bin/gedit");
+                            value <=> root.external-editor;
+                            accepted => { root.set-external-editor(root.external-editor, root.external-editor-args); }
+                        }
+                        VerticalLayout {
+                            alignment: end;
+                            GhostButton {
+                                text: root.lang-en ? "Browse…" : "选择程序…";
+                                clicked => { root.pick-external-editor(); }
+                            }
+                        }
+                    }
+                    LabeledInput {
+                        label: root.lang-en ? "Arguments (optional)" : "启动参数（可选）";
+                        placeholder: root.lang-en
+                            ? "e.g. -multiInst -nosession; {file} = the file, else it goes last"
+                            : "例如 -multiInst -nosession；{file} 代表文件，不写则放在最后";
+                        value <=> root.external-editor-args;
+                        accepted => { root.set-external-editor(root.external-editor, root.external-editor-args); }
+                    }
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+                        GhostButton {
+                            text: root.lang-en ? "Use system default" : "使用系统默认";
+                            clicked => {
+                                root.external-editor = "";
+                                root.external-editor-args = "";
+                                root.set-external-editor("", "");
+                            }
+                        }
+                        PrimaryButton {
+                            text: root.lang-en ? "Save" : "保存";
+                            clicked => { root.set-external-editor(root.external-editor, root.external-editor-args); }
+                        }
+                    }
+                }
             }
 
             // --- Local shells page (#533, #538) ------------------------
@@ -1999,6 +2716,7 @@ export component InterfacePanel inherits Rectangle {
                 padding-left: 20px;
                 padding-right: 20px;
                 padding-top: 14px;
+                padding-bottom: 24px;
                 spacing: 8px;
                 alignment: start;
                 SectionHeader { text: root.lang-en ? "LOCAL SHELLS" : "本地终端"; height: 24px; }
@@ -2014,9 +2732,13 @@ export component InterfacePanel inherits Rectangle {
                     font-size: 11px * Theme.panel-font;
                     wrap: word-wrap;
                 }
-                if root.detected-shells != "" : Text {
-                    text: (root.lang-en ? "Detected: " : "已检测到：") + root.detected-shells;
-                    color: Theme.text-secondary;
+                if root.shell-edit-id != "" : Text {
+                    text: root.shell-edit-builtin
+                        ? (root.lang-en
+                            ? "Editing a built-in shell. A blank name or program goes back to the original."
+                            : "正在编辑内置终端。名称或程序留空即恢复原值。")
+                        : (root.lang-en ? "Editing a custom shell." : "正在编辑自定义终端。");
+                    color: Theme.accent;
                     font-size: 11px * Theme.panel-font;
                     wrap: word-wrap;
                 }
@@ -2030,7 +2752,9 @@ export component InterfacePanel inherits Rectangle {
                     LabeledInput {
                         horizontal-stretch: 1;
                         label: root.lang-en ? "Program" : "程序";
-                        placeholder: root.is-windows ? "C:\\msys64\\usr\\bin\\zsh.exe" : "/usr/bin/fish";
+                        placeholder: root.shell-edit-builtin
+                            ? (root.lang-en ? "Built-in default" : "内置默认")
+                            : (root.is-windows ? "C:\\msys64\\usr\\bin\\zsh.exe" : "/usr/bin/fish");
                         value <=> root.shell-new-program;
                     }
                     VerticalLayout {
@@ -2064,15 +2788,68 @@ export component InterfacePanel inherits Rectangle {
                 }
                 HorizontalLayout {
                     alignment: end;
-                    PrimaryButton {
-                        text: root.lang-en ? "Add shell" : "添加终端";
+                    spacing: 8px;
+                    if root.shell-edit-id != "" : GhostButton {
+                        text: root.lang-en ? "Cancel" : "取消";
                         clicked => {
-                            root.add-custom-shell(root.shell-new-name, root.shell-new-program,
-                                root.shell-new-args, root.shell-new-directory);
+                            root.shell-new-name = ""; root.shell-new-program = "";
+                            root.shell-new-args = ""; root.shell-new-directory = "";
+                            root.shell-edit-id = ""; root.shell-edit-builtin = false;
+                        }
+                    }
+                    PrimaryButton {
+                        text: root.shell-edit-id != ""
+                            ? (root.lang-en ? "Save changes" : "保存修改")
+                            : (root.lang-en ? "Add shell" : "添加终端");
+                        clicked => {
+                            if (root.shell-edit-id != "") {
+                                root.update-shell(root.shell-edit-id, root.shell-new-name,
+                                    root.shell-new-program, root.shell-new-args, root.shell-new-directory);
+                            } else {
+                                root.add-custom-shell(root.shell-new-name, root.shell-new-program,
+                                    root.shell-new-args, root.shell-new-directory);
+                            }
                         }
                     }
                 }
                 Rectangle { height: 1px; background: Theme.border-subtle; }
+                // Built-in and detected shells (#612): editable and removable;
+                // "Re-scan & reset" forgets every change and detects again.
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.lang-en ? "Built-in and detected" : "内置与自动检测";
+                        color: Theme.text-secondary;
+                        font-size: 12px * Theme.panel-font;
+                        vertical-alignment: center;
+                    }
+                    GhostButton {
+                        text: root.launchers-scanning
+                            ? (root.lang-en ? "Scanning…" : "正在检测…")
+                            : (root.lang-en ? "Re-scan & reset" : "重新检测并恢复");
+                        clicked => { root.reset-launchers("shells"); }
+                    }
+                }
+                Text {
+                    text: root.lang-en
+                        ? "Removed shells leave Quick connect and the + menu. Re-scan & reset brings every built-in shell back as it was found and lists newly installed ones; your own shells below are kept."
+                        : "删除的终端不再出现在快速连接和 + 菜单中。“重新检测并恢复”会把所有内置终端恢复为检测到的原样，并列出新安装的终端；下方自定义终端不受影响。";
+                    color: Theme.text-muted;
+                    font-size: 11px * Theme.panel-font;
+                    wrap: word-wrap;
+                }
+                for item in root.builtin-shells : BuiltinLauncherRow {
+                    item: item;
+                    lang-en: root.lang-en;
+                    edit => { root.edit-launcher(item.id); }
+                    set-hidden(hidden) => { root.set-launcher-hidden(item.id, hidden); }
+                }
+                Text {
+                    text: root.lang-en ? "Custom" : "自定义";
+                    color: Theme.text-secondary;
+                    font-size: 12px * Theme.panel-font;
+                }
                 if root.custom-shells.length == 0 : Text {
                     text: root.lang-en ? "No custom shells yet." : "暂无自定义终端。";
                     color: Theme.text-muted;
@@ -2094,6 +2871,10 @@ export component InterfacePanel inherits Rectangle {
                             }
                         }
                         GhostButton {
+                            text: root.lang-en ? "Edit" : "编辑";
+                            clicked => { root.edit-launcher("system:custom:" + shell.id); }
+                        }
+                        GhostButton {
                             text: root.lang-en ? "Remove" : "删除";
                             clicked => { root.remove-custom-shell(shell.id); }
                         }
@@ -2106,6 +2887,7 @@ export component InterfacePanel inherits Rectangle {
                 padding-left: 20px;
                 padding-right: 20px;
                 padding-top: 14px;
+                padding-bottom: 24px;
                 spacing: 8px;
                 alignment: start;
                 SectionHeader { text: "WSL"; height: 24px; }
@@ -2184,6 +2966,7 @@ export component InterfacePanel inherits Rectangle {
                 padding-left: 20px;
                 padding-right: 20px;
                 padding-top: 14px;
+                padding-bottom: 24px;
                 spacing: 8px;
                 alignment: start;
                 SectionHeader { text: root.lang-en ? "AI AGENTS" : "AI 智能体"; height: 24px; }
@@ -2196,6 +2979,107 @@ export component InterfacePanel inherits Rectangle {
                             ? "Installed agents such as Claude Code, Codex and Gemini CLI are found automatically. Add any other agent here: the command runs in your login shell, e.g. kiro-cli chat."
                             : "Claude Code、Codex、Gemini CLI 等已安装的智能体会被自动识别。其他智能体可在此添加：命令在登录 shell 中运行，例如 kiro-cli chat。");
                     color: Theme.text-muted;
+                    font-size: 11px * Theme.panel-font;
+                    wrap: word-wrap;
+                }
+                // Where every agent starts (#629). A coding agent works on a
+                // repository, so a tab that opens in the user's profile folder
+                // means every session begins with a cd; the folder is set once.
+                Text {
+                    text: root.lang-en ? "Start folder for every agent" : "所有智能体的启动目录";
+                    color: Theme.text-secondary;
+                    font-size: 12px * Theme.panel-font;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 26px;
+                        background: Theme.bg-root;
+                        border-radius: Theme.radius-sm;
+                        Text {
+                            x: 8px;
+                            width: parent.width - 16px;
+                            height: parent.height;
+                            text: root.agent-directory == ""
+                                ? (root.lang-en ? "(the user's home folder)" : "（用户主目录）")
+                                : root.agent-directory;
+                            color: root.agent-directory == "" ? Theme.text-muted : Theme.text-primary;
+                            font-size: Theme.fs-sm;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                    GhostButton {
+                        text: root.lang-en ? "Browse…" : "选择目录…";
+                        clicked => { root.pick-agent-default-directory(); }
+                    }
+                    if root.agent-directory != "" : GhostButton {
+                        text: root.lang-en ? "Use home" : "恢复默认";
+                        clicked => { root.clear-agent-default-directory(); }
+                    }
+                }
+                // Folders recorded by the working-folder popup, grouped per
+                // agent. The popup reads the same store, so the two views
+                // stay in sync: picking a folder there shows up here, and
+                // pruning a record here removes it from the popup's list.
+                if root.agent-folder-records.length > 0 : VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: root.lang-en ? "Folders recorded by the launch popup" : "启动弹窗记录的目录";
+                        color: Theme.text-secondary;
+                        font-size: 12px * Theme.panel-font;
+                    }
+                    for rec in root.agent-folder-records : VerticalLayout {
+                        spacing: 2px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: rec.name;
+                                color: Theme.text-primary;
+                                font-size: 12px * Theme.panel-font;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            GhostButton {
+                                text: root.lang-en ? "Clear" : "清除记录";
+                                clicked => { root.clear-agent-folder-records(rec.id); }
+                            }
+                        }
+                        for dir in rec.directories : Rectangle {
+                            height: 26px;
+                            border-radius: Theme.radius-sm;
+                            background: Theme.bg-root;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 4px;
+                                spacing: 4px;
+                                Text {
+                                    text: dir;
+                                    color: Theme.text-primary;
+                                    font-family: Theme.font-mono;
+                                    font-size: Theme.fs-sm;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                                GhostButton {
+                                    text: root.lang-en ? "Remove" : "移除";
+                                    clicked => { root.remove-agent-folder-record(rec.id, dir); }
+                                }
+                            }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+                }
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+                if root.agent-edit-id != "" : Text {
+                    text: root.agent-edit-builtin
+                        ? (root.lang-en
+                            ? "Editing a detected agent. A blank name or command goes back to the original."
+                            : "正在编辑自动检测的智能体。名称或命令留空即恢复原值。")
+                        : (root.lang-en ? "Editing a custom agent." : "正在编辑自定义智能体。");
+                    color: Theme.accent;
                     font-size: 11px * Theme.panel-font;
                     wrap: word-wrap;
                 }
@@ -2227,15 +3111,70 @@ export component InterfacePanel inherits Rectangle {
                 }
                 HorizontalLayout {
                     alignment: end;
-                    PrimaryButton {
-                        text: root.lang-en ? "Add agent" : "添加智能体";
+                    spacing: 8px;
+                    if root.agent-edit-id != "" : GhostButton {
+                        text: root.lang-en ? "Cancel" : "取消";
                         clicked => {
-                            root.add-custom-agent(root.agent-new-name, root.agent-new-command,
-                                root.agent-new-directory);
+                            root.agent-new-name = ""; root.agent-new-command = "";
+                            root.agent-new-directory = "";
+                            root.agent-edit-id = ""; root.agent-edit-builtin = false;
+                        }
+                    }
+                    PrimaryButton {
+                        text: root.agent-edit-id != ""
+                            ? (root.lang-en ? "Save changes" : "保存修改")
+                            : (root.lang-en ? "Add agent" : "添加智能体");
+                        clicked => {
+                            if (root.agent-edit-id != "") {
+                                root.update-agent(root.agent-edit-id, root.agent-new-name,
+                                    root.agent-new-command, root.agent-new-directory);
+                            } else {
+                                root.add-custom-agent(root.agent-new-name, root.agent-new-command,
+                                    root.agent-new-directory);
+                            }
                         }
                     }
                 }
                 Rectangle { height: 1px; background: Theme.border-subtle; }
+                // Detected agents (#612): editable and removable; "Re-scan &
+                // reset" forgets every change and detects again.
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.lang-en ? "Detected on this computer" : "本机检测到的智能体";
+                        color: Theme.text-secondary;
+                        font-size: 12px * Theme.panel-font;
+                        vertical-alignment: center;
+                    }
+                    GhostButton {
+                        text: root.launchers-scanning
+                            ? (root.lang-en ? "Scanning…" : "正在检测…")
+                            : (root.lang-en ? "Re-scan & reset" : "重新检测并恢复");
+                        clicked => { root.reset-launchers("agents"); }
+                    }
+                }
+                Text {
+                    text: root.builtin-agents.length == 0
+                        ? (root.lang-en ? "No known agent CLI was found." : "未检测到已知的智能体 CLI。")
+                        : (root.lang-en
+                            ? "Removed agents leave Quick connect and the + menu. Re-scan & reset brings every detected agent back as it was found and lists newly installed ones; your own agents below are kept."
+                            : "删除的智能体不再出现在快速连接和 + 菜单中。“重新检测并恢复”会把所有检测到的智能体恢复原样，并列出新安装的；下方自定义智能体不受影响。");
+                    color: Theme.text-muted;
+                    font-size: 11px * Theme.panel-font;
+                    wrap: word-wrap;
+                }
+                for item in root.builtin-agents : BuiltinLauncherRow {
+                    item: item;
+                    lang-en: root.lang-en;
+                    edit => { root.edit-launcher(item.id); }
+                    set-hidden(hidden) => { root.set-launcher-hidden(item.id, hidden); }
+                }
+                Text {
+                    text: root.lang-en ? "Custom" : "自定义";
+                    color: Theme.text-secondary;
+                    font-size: 12px * Theme.panel-font;
+                }
                 if root.custom-agents.length == 0 : Text {
                     text: root.lang-en ? "No custom agents yet." : "暂无自定义智能体。";
                     color: Theme.text-muted;
@@ -2256,6 +3195,10 @@ export component InterfacePanel inherits Rectangle {
                             }
                         }
                         GhostButton {
+                            text: root.lang-en ? "Edit" : "编辑";
+                            clicked => { root.edit-launcher("agent:custom:" + agent.id); }
+                        }
+                        GhostButton {
                             text: root.lang-en ? "Remove" : "删除";
                             clicked => { root.remove-custom-agent(agent.id); }
                         }
@@ -2268,6 +3211,7 @@ export component InterfacePanel inherits Rectangle {
                 padding-left: 20px;
                 padding-right: 20px;
                 padding-top: 14px;
+                padding-bottom: 24px;
                 spacing: 0;
                 alignment: start;
                 SectionHeader { text: root.lang-en ? "SIDEBARS" : "侧栏"; height: 24px; }
@@ -2296,6 +3240,16 @@ export component InterfacePanel inherits Rectangle {
                     Switch {
                         on: root.collapse-sftp-default;
                         toggled(v) => { root.collapse-sftp-default = v; root.set-collapse-sftp-default(v); }
+                    }
+                }
+                SettingRow {
+                    label: root.lang-en ? "Auto-collapse Home after connecting" : "连接后自动收起 Home 侧栏";
+                    desc: root.lang-en
+                        ? "Collapse the session list after the active terminal connects successfully. Click Home to expand it again."
+                        : "当前终端连接成功后自动收起会话列表，点击 Home 图标可再次展开。";
+                    Switch {
+                        on: root.auto-collapse-home;
+                        toggled(v) => { root.auto-collapse-home = v; root.set-auto-collapse-home(v); }
                     }
                 }
                 // Welcome page as a sidebar — lived on its own "Welcome page"
@@ -2334,6 +3288,7 @@ export component InterfacePanel inherits Rectangle {
                 padding-left: 20px;
                 padding-right: 20px;
                 padding-top: 14px;
+                padding-bottom: 24px;
                 spacing: 0;
                 alignment: start;
                 SectionHeader { text: root.lang-en ? "SESSION SYNC" : "会话同步"; height: 24px; }
@@ -2362,6 +3317,7 @@ export component InterfacePanel inherits Rectangle {
                 padding-left: 20px;
                 padding-right: 20px;
                 padding-top: 14px;
+                padding-bottom: 24px;
                 spacing: 10px;
                 alignment: start;
                 SectionHeader { text: "WEBDAV"; height: 24px; }
@@ -2437,11 +3393,175 @@ export component InterfacePanel inherits Rectangle {
                 }
             }
 
+            // --- Backup & restore page (#604) --------------------------
+            if root.ifd-page == "backup" : VerticalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: 14px;
+                padding-bottom: 24px;
+                spacing: 10px;
+                alignment: start;
+                SectionHeader { text: root.lang-en ? "BACK UP" : "备份"; height: 24px; }
+                Text {
+                    text: root.backup-inventory;
+                    color: Theme.text-muted; font-size: 11px * Theme.panel-font; wrap: word-wrap;
+                }
+                SettingRow {
+                    label: root.lang-en ? "Connections" : "连接";
+                    desc: root.lang-en
+                        ? "Saved connections with their groups, jump hosts and SFTP bookmarks."
+                        : "已保存的连接，含分组、跳板关系和 SFTP 书签。";
+                    Switch { on: root.backup-connections; toggled(v) => { root.backup-connections = v; } }
+                }
+                SettingRow {
+                    label: root.lang-en ? "Saved logins" : "已保存身份";
+                    desc: root.lang-en ? "Logins shared by several connections." : "多个连接共用的登录身份。";
+                    Switch { on: root.backup-credentials; toggled(v) => { root.backup-credentials = v; } }
+                }
+                SettingRow {
+                    label: root.lang-en ? "Quick commands" : "快捷命令";
+                    Switch { on: root.backup-quick; toggled(v) => { root.backup-quick = v; } }
+                }
+                SettingRow {
+                    label: root.lang-en ? "Preferences" : "偏好设置";
+                    desc: root.lang-en
+                        ? "Appearance, terminal, input and other settings. Folders, window size and custom wallpaper files stay on this computer."
+                        : "外观、终端、输入等设置。本机文件夹路径、窗口大小和自定义壁纸文件不会备份。";
+                    Switch { on: root.backup-prefs; toggled(v) => { root.backup-prefs = v; } }
+                }
+                SettingRow {
+                    label: root.lang-en ? "Include passwords and keys" : "包含密码和私钥";
+                    desc: root.lang-en
+                        ? "Off: no secret leaves this computer. On: they are encrypted with a passphrase you choose; MeatShell cannot recover it if you forget it. Key files referenced by path are not copied."
+                        : "关闭：任何密钥都不会离开本机。开启：用你设定的口令加密，忘记口令将无法恢复。按路径引用的私钥文件不会被复制。";
+                    show-divider: false;
+                    Switch { on: root.backup-secrets; toggled(v) => { root.backup-secrets = v; } }
+                }
+                if root.backup-secrets : LabeledInput {
+                    label: root.lang-en ? "Passphrase (8+ characters)" : "口令（至少 8 个字符）";
+                    password: true;
+                    value <=> root.backup-passphrase;
+                }
+                if root.backup-secrets : LabeledInput {
+                    label: root.lang-en ? "Repeat passphrase" : "再次输入口令";
+                    password: true;
+                    value <=> root.backup-passphrase2;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    GhostButton {
+                        text: root.lang-en ? "Upload to WebDAV" : "上传到 WebDAV";
+                        clicked => { root.backup-export-webdav(); }
+                    }
+                    PrimaryButton {
+                        text: root.lang-en ? "Save backup file…" : "保存备份文件…";
+                        clicked => { root.backup-export-file(); }
+                    }
+                }
+
+                SectionHeader { text: root.lang-en ? "RESTORE" : "恢复"; height: 24px; }
+                if !root.restore-loaded : VerticalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: root.lang-en
+                            ? "Nothing changes until you have checked the preview. Existing items are kept unless you choose to overwrite them. WebDAV uses the WebDAV page's server and saves as meatshell-backup.json beside the connections file."
+                            : "确认预览前不会做任何改动。默认保留现有配置，选择覆盖时才替换。WebDAV 使用「WebDAV」页的服务器，文件名为 meatshell-backup.json，与连接文件放在同一目录。";
+                        color: Theme.text-muted; font-size: 11px * Theme.panel-font; wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        GhostButton {
+                            text: root.lang-en ? "Download from WebDAV" : "从 WebDAV 下载";
+                            clicked => { root.restore-from-webdav(); }
+                        }
+                        PrimaryButton {
+                            text: root.lang-en ? "Open backup file…" : "打开备份文件…";
+                            clicked => { root.restore-open-file(); }
+                        }
+                    }
+                }
+                if root.restore-loaded : VerticalLayout {
+                    spacing: 10px;
+                    Rectangle {
+                        background: Theme.bg-panel-alt;
+                        border-radius: 6px;
+                        VerticalLayout {
+                            padding: 10px;
+                            Text {
+                                text: root.restore-preview;
+                                color: Theme.text-primary; font-size: 12px * Theme.panel-font; wrap: word-wrap;
+                            }
+                        }
+                    }
+                    if root.restore-locked : HorizontalLayout {
+                        spacing: 8px;
+                        LabeledInput {
+                            horizontal-stretch: 1;
+                            label: root.lang-en ? "Backup passphrase" : "备份口令";
+                            password: true;
+                            value <=> root.restore-passphrase;
+                        }
+                        GhostButton {
+                            y: parent.height - self.height;
+                            text: root.lang-en ? "Unlock" : "解锁";
+                            clicked => { root.restore-unlock(); }
+                        }
+                    }
+                    if root.restore-conflicts > 0 : SettingRow {
+                        label: root.lang-en ? "Overwrite conflicting items" : "覆盖冲突项";
+                        desc: root.lang-en
+                            ? "Replace your current version of each conflicting item with the one in the backup."
+                            : "用备份中的版本替换当前每个冲突项。";
+                        show-divider: false;
+                        Switch {
+                            on: root.restore-overwrite;
+                            toggled(v) => { root.restore-overwrite = v; root.restore-confirming = false; }
+                        }
+                    }
+                    if root.restore-confirming : Text {
+                        text: root.lang-en
+                            ? "This replaces " + root.restore-conflicts + " item(s) on this computer. Click Overwrite to continue."
+                            : "这将替换本机的 " + root.restore-conflicts + " 项配置。点击「确认覆盖」继续。";
+                        color: Theme.danger; font-size: 12px * Theme.panel-font; wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        GhostButton {
+                            text: root.lang-en ? "Cancel" : "取消";
+                            clicked => { root.restore-confirming = false; root.restore-cancel(); }
+                        }
+                        PrimaryButton {
+                            text: root.restore-confirming
+                                ? (root.lang-en ? "Overwrite" : "确认覆盖")
+                                : (root.lang-en ? "Restore" : "恢复");
+                            clicked => {
+                                if (root.restore-overwrite && root.restore-conflicts > 0 && !root.restore-confirming) {
+                                    root.restore-confirming = true;
+                                } else {
+                                    root.restore-confirming = false;
+                                    root.restore-apply(root.restore-overwrite && root.restore-conflicts > 0);
+                                }
+                            }
+                        }
+                    }
+                }
+                Text {
+                    text: root.backup-status;
+                    color: Theme.text-muted;
+                    font-size: 11px * Theme.panel-font;
+                    wrap: word-wrap;
+                }
+            }
+
             // --- Download page -----------------------------------------
             if root.ifd-page == "download" : VerticalLayout {
                 padding-left: 20px;
                 padding-right: 20px;
                 padding-top: 14px;
+                padding-bottom: 24px;
                 spacing: 0;
                 alignment: start;
                 SectionHeader { text: root.lang-en ? "DOWNLOAD" : "下载"; height: 24px; }
@@ -2450,10 +3570,20 @@ export component InterfacePanel inherits Rectangle {
                     desc: root.lang-en
                         ? "Every download prompts for a location instead of using the preset folder."
                         : "每次下载都询问保存位置,而不是直接存到预设下载目录。";
-                    show-divider: false;
                     Switch {
                         on: root.download-always-ask;
                         toggled(v) => { root.download-always-ask = v; root.set-download-always-ask(v); }
+                    }
+                }
+                SettingRow {
+                    label: root.lang-en ? "Resume SFTP downloads" : "SFTP 断点续传";
+                    desc: root.lang-en
+                        ? "Keep .filepart files on interruption. Download again to the same folder to resume."
+                        : "中断或取消时保留 .filepart 文件，再次下载到同一目录即可续传。";
+                    show-divider: false;
+                    Switch {
+                        on: root.download-resume;
+                        toggled(v) => { root.download-resume = v; root.set-download-resume(v); }
                     }
                 }
             }
@@ -2463,6 +3593,7 @@ export component InterfacePanel inherits Rectangle {
                 padding-left: 20px;
                 padding-right: 20px;
                 padding-top: 14px;
+                padding-bottom: 24px;
                 spacing: 0;
                 alignment: start;
                 SectionHeader { text: root.lang-en ? "SESSION LOG" : "会话日志"; height: 24px; }
@@ -2526,7 +3657,7 @@ export component InterfacePanel inherits Rectangle {
                         on: root.mcp-enabled;
                         toggled(v) => {
                             root.mcp-enabled = v;
-                            root.set-mcp-permissions(v, root.mcp-use-saved-credentials, root.mcp-allow-commands, root.mcp-allow-file-transfers);
+                            root.set-mcp-permissions(v, root.mcp-use-saved-credentials, root.mcp-allow-commands, root.mcp-allow-file-transfers, root.mcp-allow-sudo, root.mcp-audit-enabled);
                         }
                     }
                 }
@@ -2539,7 +3670,7 @@ export component InterfacePanel inherits Rectangle {
                         on: root.mcp-use-saved-credentials;
                         toggled(v) => {
                             root.mcp-use-saved-credentials = v;
-                            root.set-mcp-permissions(root.mcp-enabled, v, root.mcp-allow-commands, root.mcp-allow-file-transfers);
+                            root.set-mcp-permissions(root.mcp-enabled, v, root.mcp-allow-commands, root.mcp-allow-file-transfers, root.mcp-allow-sudo, root.mcp-audit-enabled);
                         }
                     }
                 }
@@ -2553,7 +3684,7 @@ export component InterfacePanel inherits Rectangle {
                         on: root.mcp-allow-commands;
                         toggled(v) => {
                             root.mcp-allow-commands = v;
-                            root.set-mcp-permissions(root.mcp-enabled, root.mcp-use-saved-credentials, v, root.mcp-allow-file-transfers);
+                            root.set-mcp-permissions(root.mcp-enabled, root.mcp-use-saved-credentials, v, root.mcp-allow-file-transfers, root.mcp-allow-sudo, root.mcp-audit-enabled);
                         }
                     }
                 }
@@ -2567,7 +3698,35 @@ export component InterfacePanel inherits Rectangle {
                         on: root.mcp-allow-file-transfers;
                         toggled(v) => {
                             root.mcp-allow-file-transfers = v;
-                            root.set-mcp-permissions(root.mcp-enabled, root.mcp-use-saved-credentials, root.mcp-allow-commands, v);
+                            root.set-mcp-permissions(root.mcp-enabled, root.mcp-use-saved-credentials, root.mcp-allow-commands, v, root.mcp-allow-sudo, root.mcp-audit-enabled);
+                        }
+                    }
+                }
+                SettingRow {
+                    label: root.lang-en ? "Allow sudo / run as another user" : "允许 sudo / 以其他用户运行";
+                    desc: root.lang-en
+                        ? "Lets run_command elevate with sudo or run as another account. The saved password is piped to sudo and never shown. Off by default."
+                        : "允许 run_command 通过 sudo 提权或以其他账户运行。已保存的密码通过管道交给 sudo，不会显示。默认关闭。";
+                    show-divider: false;
+                    Switch {
+                        on: root.mcp-allow-sudo;
+                        toggled(v) => {
+                            root.mcp-allow-sudo = v;
+                            root.set-mcp-permissions(root.mcp-enabled, root.mcp-use-saved-credentials, root.mcp-allow-commands, root.mcp-allow-file-transfers, v, root.mcp-audit-enabled);
+                        }
+                    }
+                }
+                SettingRow {
+                    label: root.lang-en ? "Audit log" : "操作审计日志";
+                    desc: root.lang-en
+                        ? "Records every MCP and CLI operation per host in mcp-audit.jsonl beside sessions.json, with secrets redacted and a tamper-evident hash chain. View it with meatshell cli audit."
+                        : "按主机记录每次 MCP 和 CLI 操作，写入 sessions.json 旁的 mcp-audit.jsonl；敏感信息已脱敏，并以哈希链防篡改。可用 meatshell cli audit 查看。";
+                    show-divider: false;
+                    Switch {
+                        on: root.mcp-audit-enabled;
+                        toggled(v) => {
+                            root.mcp-audit-enabled = v;
+                            root.set-mcp-permissions(root.mcp-enabled, root.mcp-use-saved-credentials, root.mcp-allow-commands, root.mcp-allow-file-transfers, root.mcp-allow-sudo, v);
                         }
                     }
                 }
@@ -2673,7 +3832,7 @@ export component InterfacePanel inherits Rectangle {
                 }
                 Text {
                     text: root.update-status;
-                    color: root.update-error ? #e57373 : Theme.text-muted;
+                    color: root.update-error ? Theme.danger : Theme.text-muted;
                     font-size: Theme.fs-sm;
                     wrap: word-wrap;
                 }
@@ -2789,16 +3948,16 @@ export component InterfacePanel inherits Rectangle {
                             }
                             if mirror.fastest : Text {
                                 text: "最快";
-                                color: #4caf50;
+                                color: Theme.success;
                                 font-size: Theme.fs-xs;
                                 vertical-alignment: center;
                             }
                             Text {
                                 min-width: 64px;
                                 text: mirror.ping;
-                                color: mirror.level == 1 ? #4caf50
-                                     : mirror.level == 2 ? #e0a040
-                                     : mirror.level >= 3 ? #e57373
+                                color: mirror.level == 1 ? Theme.success
+                                     : mirror.level == 2 ? Theme.warning
+                                     : mirror.level >= 3 ? Theme.danger
                                      : Theme.text-muted;
                                 font-size: Theme.fs-sm;
                                 horizontal-alignment: right;
@@ -2818,7 +3977,7 @@ export component InterfacePanel inherits Rectangle {
                                 Text {
                                     text: "\u{E5CD}";   // close
                                     font-family: "Material Icons";
-                                    color: mirror-del-ta.has-hover ? #e57373 : Theme.text-muted;
+                                    color: mirror-del-ta.has-hover ? Theme.danger : Theme.text-muted;
                                     font-size: Theme.fs-sm;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
@@ -2837,7 +3996,7 @@ export component InterfacePanel inherits Rectangle {
                     }
                     if root.update-mirror-error != "" : Text {
                         text: root.update-mirror-error;
-                        color: #e57373;
+                        color: Theme.danger;
                         font-size: Theme.fs-sm;
                         wrap: word-wrap;
                     }
@@ -2859,7 +4018,7 @@ export component InterfacePanel inherits Rectangle {
                     }
                 }
             }
-
+                settings-pages-end := Rectangle { height: 0px; }
                 }
             }
         }

@@ -1,13 +1,15 @@
 [package]
 name = "meatshell"
-version = "0.8.2"
+version = "0.8.9"
 edition = "2021"
 authors = ["meatshell contributors"]
 description = "A lightweight FinalShell-style SSH/terminal client written in Rust + Slint"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/your/meatshell"
 readme = "README.md"
-rust-version = "1.88"
+# 1.94 is IronRDP's floor: the in-app RDP client (#558) links it in, and the
+# 1.88-era releases render compressed bitmaps incorrectly.
+rust-version = "1.94"
 
 [package.metadata.deb]
 extended-description = "MeatShell is a cross-platform terminal client written in Rust and Slint."
@@ -26,11 +28,36 @@ section = "net"
 priority = "optional"
 assets = [
     ["target/release/meatshell", "usr/bin/meatshell", "755"],
+    # H.264 for the remote desktop's graphics pipeline. Loaded at runtime from
+    # this path (`src/rdp_h264.rs`), not linked in: Cisco's binary is the one
+    # with the patent coverage. Fetched by scripts/fetch_openh264.sh.
+    ["target/release/libopenh264.so.8", "usr/lib/meatshell/libopenh264.so.8", "644"],
     ["assets/meatshell.desktop", "usr/share/applications/", "644"],
     ["assets/icon@512.png", "usr/share/icons/hicolor/512x512/apps/meatshell.png", "644"],
     ["THIRD_PARTY_NOTICES.md", "usr/share/doc/meatshell/", "644"],
     ["docs/REMOTE_MCP.md", "usr/share/doc/meatshell/", "644"],
 ]
+
+# The same files as the .deb, for Fedora / RHEL / openSUSE (#626). Built by
+# cargo-generate-rpm in the release workflow from the binary the .deb uses.
+# Library requirements are read from the binaries with `ldd` (auto-req), so
+# only what is loaded at run time has to be named here.
+[package.metadata.generate-rpm]
+release = "1"
+assets = [
+    { source = "target/release/meatshell", dest = "/usr/bin/meatshell", mode = "755" },
+    # Private copy of Cisco's OpenH264, found by `src/rdp_h264.rs` at this path.
+    { source = "target/release/libopenh264.so.8", dest = "/usr/lib/meatshell/libopenh264.so.8", mode = "644" },
+    { source = "assets/meatshell.desktop", dest = "/usr/share/applications/meatshell.desktop", mode = "644" },
+    { source = "assets/icon@512.png", dest = "/usr/share/icons/hicolor/512x512/apps/meatshell.png", mode = "644" },
+    { source = "THIRD_PARTY_NOTICES.md", dest = "/usr/share/doc/meatshell/THIRD_PARTY_NOTICES.md", mode = "644", doc = true },
+    { source = "docs/REMOTE_MCP.md", dest = "/usr/share/doc/meatshell/REMOTE_MCP.md", mode = "644", doc = true },
+]
+
+# RDP drives FreeRDP's client, which the binary does not link; Fedora and
+# openSUSE both call the package `freerdp`. Recommended, as in the .deb.
+[package.metadata.generate-rpm.recommends]
+freerdp = "*"
 
 [features]
 # Cloud/server CLI and MCP build without compiling the desktop UI.
@@ -63,18 +90,16 @@ chrono = { version = "0.4", features = ["serde"] }
 sysinfo = "0.33"
 uuid = { version = "1", features = ["v4", "serde"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "io-util", "net", "time", "fs", "signal"] }
-# Pinned to 0.49: RUSTSEC-2026-0154 (an unbounded-allocation DoS in russh's
-# ssh-AGENT frame parsing) is fixed only in >= 0.60.3, which drags in pre-release
-# crypto crates (ed25519-dalek 3.0.0-pre, aes-gcm 0.11.0-rc, 鈥?. meatshell never
-# uses the ssh-agent, so the advisory is not reachable here 鈥?see audit.toml.
-# Revisit the upgrade once russh's deps leave the -rc channel (cf. PR #151).
-russh = "0.49"
-russh-keys = "0.49"
-ssh-key = "0.6"
+# russh 0.61 brings RUSTSEC-2026-0154's fix and ssh-key 0.7, which accepts the
+# 1024-bit RSA host keys of older servers (#564). `ring` stays the crypto
+# backend (no aws-lc-rs C build); `des` keeps the legacy 3DES-CBC fallback for
+# old servers and network gear (#172). ssh-key must match
+# russh's exact pin.
+russh = { version = "0.65", default-features = false, features = ["flate2", "ring", "rsa", "des"] }
+ssh-key = "=0.7.0-rc.11"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rand = "0.8"
-async-trait = "0.1"
 futures = "0.3"
 # 0.16.2+ clamps the saved cursor on resize; older versions panic after
 # resizing inside nano/vim and leaving the alternate screen (#490).
@@ -148,6 +173,74 @@ tar = "0.4"
 # .ico embedded by winresource at link time; on macOS from the app bundle.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
 
+# RDP spoken in-process (#558): the desktop is decoded into an RGBA buffer the
+# tab paints, instead of being handed to mstsc / FreeRDP in its own window.
+# IronRDP is the Devolutions pure-Rust implementation; `-blocking` wraps its
+# state machines for a synchronous worker thread, and `sspi` is only there for
+# NLA (CredSSP) on Windows servers.
+ironrdp-blocking = "0.12"
+ironrdp-connector = "0.12"
+# Display Control: lets the remote desktop adopt the tab's size instead of
+# staying at whatever resolution the connection was opened with.
+ironrdp-displaycontrol = "0.10"
+ironrdp-dvc = "0.10"
+# Graphics Pipeline Extension: the codec path the system client uses. Without
+# it a Windows server repaints the desktop as classic bitmap updates, one
+# rectangle of raw pixels at a time, which is why dragging a window or
+# scrolling a page looked like a slideshow next to mstsc.
+#
+# The H.264 decoder is what makes the pipeline worth having: a server offers
+# EGFX in two codecs, RemoteFX and AVC, and it picks AVC (420, or 444 when the
+# client can decode both views) for everything a desktop does. With no decoder
+# the AVC capability sets are filtered out of the advertisement and the session
+# falls back to RemoteFX — which reads as "EGFX is not working".
+#
+# OpenH264 is loaded at runtime rather than compiled in (#631): Cisco's
+# prebuilt binaries carry the H.264 patent coverage, a source build does not,
+# and the installers are meant to ship the former. `src/rdp_h264.rs` says where
+# the file is looked for; the release workflow puts it there.
+ironrdp-egfx = { version = "0.5", features = ["openh264-libloading"] }
+ironrdp-graphics = "0.11"
+ironrdp-pdu = "0.11"
+ironrdp-session = "0.13"
+sspi = "0.23"
+# TLS for the RDP transport, and the X.509 parse that hands CredSSP the server's
+# public key. `rustls` matches the one `ureq` already uses, so no OpenSSL.
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
+x509-cert = { version = "0.2", default-features = false, features = ["std"] }
+
+# X11 DISPLAY parsing and .Xauthority lookup for SSH X11 forwarding (matches the
+# 0.13.x version already in the dependency tree via winit/x11rb).
+x11rb-protocol = "0.13"
+# Local hostname lookup when resolving Family::LOCAL entries in .Xauthority.
+# Also names this computer in the drive that RDPDR shares with the far side.
+hostname = "0.4.2"
+
+# Drive redirection (RDPDR, [MS-RDPEFS]): a folder of this machine shows up on
+# the remote desktop as a disk, so files move by being dragged inside the
+# remote Explorer — which is where the drag actually has to happen, since RDP
+# has no drag-and-drop channel of its own. `-native` is the file-system side of
+# the protocol: it serves the remote side's open/read/write/query against the
+# shared folder, one path component at a time, never following symbolic links.
+# The native backend is macOS/Linux only (see its README); on Windows the drive
+# needs a volume-root backend and the feature stays off for now.
+ironrdp-rdpdr = "0.9"
+# The static-channel trait the RDPDR and rdpsnd processors are registered
+# through (`ClientConnector::with_static_channel`), and the `AsAny` bound that
+# trait carries.
+ironrdp-core = "0.3"
+ironrdp-svc = "0.10"
+ironrdp-cliprdr = "0.9.1"
+
+# The platform clipboard/drive backends are macOS/Linux only (see the native
+# crates' READMEs). Windows uses the system RDP client (mstsc) for these, so
+# keeping them as top-level deps trips `unused_dependencies` on Windows.
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+# Patched copy (see vendor/RDPDR_PATCH.md): the unix backend only answered
+# `both` directory listings, so a drag-copy onto the shared drive was refused.
+ironrdp-rdpdr-native = { path = "vendor/ironrdp-rdpdr-native" }
+ironrdp-cliprdr-native = "0.9.1"
+
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 # Keep SSH sessions alive after the main window is hidden in the system tray.
 # Not on macOS (#486): tray-icon brings muda 0.20, while Slint's winit backend
@@ -180,7 +273,7 @@ objc2 = "0.6.4"
 block2 = "0.6.2"
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std", "block2", "NSArray", "NSError", "NSGeometry", "NSOperation",
-    "NSProcessInfo", "NSString", "NSURL",
+    "NSProcessInfo", "NSString", "NSURL", "NSUserDefaults",
 ] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std", "block2", "NSApplication", "NSDragging", "NSDraggingItem",

@@ -15,27 +15,30 @@ import "fonts/MeatshellMono-Bold.ttf";
 import "fonts/MaterialIcons-Regular.ttf";
 
 import { Theme, ThemePalette, TermColors } from "theme.slint";
+import { SignalBand } from "signal_band.slint";
+import { JumpSearch } from "jump_combo.slint";
+export { JumpSearch }
 import { Sidebar, DiskInfo } from "sidebar.slint";
 import { TabBar, TabInfo, LaunchItem } from "tabs.slint";
 import { Welcome, SessionInfo } from "welcome.slint";
+import { RecentSession, RecentsCard } from "recents.slint";
 import { SessionDialog, SessionDraft, PortFwd, TriggerDraft, JumpHop } from "session_dialog.slint";
 import { ConfirmDialog } from "confirm_dialog.slint";
 import { ModalLayer, ModalKind } from "modal.slint";
 import { LabeledInput, PrimaryButton, GhostButton, DockExpandButton, IconButton, ToolStrip } from "widgets.slint";
-import { TerminalView, TermSpan, TermMatch, FindStatus, QuickCmd, QuickDockPanel } from "terminal_view.slint";
-import { SftpEntry, SftpTreeNode, TunnelInfo } from "sftp_panel.slint";
-import { TerminalView, TermSpan, TermMatch, QuickCmd, QuickDockPanel } from "terminal_view.slint";
-import { SftpEntry, SftpTreeNode, SftpLocalPlace, TunnelInfo } from "sftp_panel.slint";
+import { TerminalView, TermSpan, TermMatch, FindStatus, QuickCmd, QuickDockPanel, CredChoice } from "terminal_view.slint";
+import { SftpEntry, SftpTreeNode, SftpLocalPlace, TunnelInfo, SftpPathSuggestion, SftpPathSuggestions } from "sftp_panel.slint";
 import { ProcWindow, ProcRow } from "proc_window.slint";
 import { SystemInfoWindow, SysInfoRow, SysMetricRow, SysNetRow } from "system_info_window.slint";
 import { EditorWindow } from "editor_window.slint";
 import { EditorPane, EditorFindResult, EditorDoc } from "editor_pane.slint";
-import { InterfacePanel, OutputRuleItem, WslProfileInfo, CustomAgentInfo, CustomShellInfo, UpdateMirrorRow, ColorThemeItem, TermSchemeItem } from "interface_panel.slint";
+import { RdpView, RdpTabState } from "rdp_view.slint";
+import { InterfacePanel, OutputRuleItem, WslProfileInfo, AgentFolderRecordInfo, CustomAgentInfo, CustomShellInfo, BuiltinLauncherInfo, CredentialInfo, UpdateMirrorRow, ColorThemeItem, TermSchemeItem, SettingsHit } from "interface_panel.slint";
 // Re-export so `slint::include_modules!` generates the detached Rust window types.
 export { ProcWindow, SystemInfoWindow, EditorWindow }
 import { ComboBox, SpinBox, LineEdit, Button, ScrollView, CheckBox, Palette } from "std-widgets.slint";
 
-export { SessionInfo, LaunchItem, SessionDraft, JumpHop, TabInfo, SftpEntry, SftpTreeNode, TunnelInfo, QuickCmd, PortFwd, WslProfileInfo, CustomAgentInfo, CustomShellInfo, UpdateMirrorRow, ThemePalette, ColorThemeItem, TermColors, TermSchemeItem, EditorFindResult }
+export { SessionInfo, LaunchItem, SessionDraft, JumpHop, TabInfo, SftpEntry, SftpTreeNode, TunnelInfo, QuickCmd, PortFwd, WslProfileInfo, AgentFolderRecordInfo, CustomAgentInfo, CustomShellInfo, BuiltinLauncherInfo, CredentialInfo, UpdateMirrorRow, ThemePalette, ColorThemeItem, TermColors, TermSchemeItem, SettingsHit, SftpPathSuggestion, SftpPathSuggestions, EditorFindResult }
 
 // --- TerminalState ---------------------------------------------------------
 // Per-terminal view-model exposed to Rust. A TabInfo has the metadata; the
@@ -75,6 +78,14 @@ export struct TerminalState {
     scroll-offset: int,    // current scrollback offset (0 = live bottom)
     is-alt-screen: bool,
     mouse-tracked: bool,     // remote app wants mouse events (btop/htop/mc)
+    // Completion popup anchored at the cursor on the shell's prompt line
+    // (#583 follow-up). Empty list = no popup.
+    hint-items: [string],
+    hint-row: int,
+    hint-col: int,
+    // A password prompt is on the cursor line, so the credential picker may
+    // open there (sudo / ssh / git ask, then stop echoing).
+    auth-prompt: bool,
     find-matches: [TermMatch], // search-highlight rectangles
     find-current: TermMatch,   // the current find match on screen; len 0 = none (#535)
     selection: [TermMatch],    // drag-selection highlight rectangles
@@ -82,6 +93,10 @@ export struct TerminalState {
     // SFTP panel state
     sftp-path: string,
     sftp-entries: [SftpEntry],
+    // Unfiltered remote listing, kept so the name filter can be changed (or
+    // cleared) without another round trip to the server.
+    sftp-all-entries: [SftpEntry],
+    sftp-filter: string,        // remote name filter; "" = show everything
     sftp-status: string,
     sftp-loading: bool,
     sftp-tree-nodes: [SftpTreeNode],
@@ -112,6 +127,18 @@ export struct TerminalState {
     sftp-local-sort-dir: int,
     sftp-local-filter: string,
     sftp-local-all-entries: [SftpEntry],
+    // Path completion caches (see sftp_complete.rs): one per path-bar side.
+    sftp-suggest: SftpPathSuggestions,
+    sftp-local-suggest: SftpPathSuggestions,
+    // Command-bar remote path picker (#251): per tab, so switching tabs returns
+    // to the folder the picker was browsing.
+    picker-open: bool,
+    picker-path: string,
+    picker-entries: [SftpEntry],
+    picker-loading: bool,
+    picker-message: string,
+    picker-insert: string,        // path to append to the command input
+    picker-insert-sequence: int,  // bumped to trigger the append
     font-size: int,             // per-session zoom override in px (0 = follow window)
     tunnels: [TunnelInfo],      // runtime SSH tunnels (#206)
     sftp-collapsed: bool,       // SFTP panel minimised — per session (#v0.5)
@@ -201,6 +228,13 @@ component WinBtn inherits Rectangle {
 component IconBtn inherits Rectangle {
     in property <string> icon;
     in property <brush> icon-color: Theme.text-secondary;
+    // Toggled-on / popup-open buttons tint the glyph instead of keeping the
+    // caller's idle colour (#579), so "on" reads the same for every button.
+    in property <brush> active-icon-color: Theme.accent;
+    // One optical size for every toolbar glyph (#579). The old binding used
+    // Theme.fs-md (13–14px), which made the 26px buttons look mostly empty and
+    // left the icons visibly smaller than the tab titles next to them.
+    in property <length> icon-size: 16px;
     in property <string> tooltip;
     in property <bool> active;
     // `breathe=true` makes the button add a separate pulse layer underneath
@@ -235,11 +269,21 @@ component IconBtn inherits Rectangle {
     // Replaces the previous `ta.has-hover || root.active` branch of the
     // combined background expression so opening a popup no longer keeps the
     // animate background loop running (#breathing-light).
+    //
+    // Active is a faint accent wash rather than the old solid `bg-hover` fill
+    // (#579): the command bar is on by default, so a full grey square made the
+    // toolbar look like one permanently pressed button and drowned out the
+    // icons beside it. The accent tint stays legible next to the hover fill.
+    //
+    // The short fade keeps the cluster from flickering as the pointer sweeps
+    // across it (#579); 120ms is short enough that a click still feels instant.
     static-bg := Rectangle {
         x: 0px; y: 0px;
         width: 100%; height: 100%;
         border-radius: Theme.radius-sm;
-        background: ta.has-hover || root.active ? Theme.bg-hover : transparent;
+        background: ta.has-hover ? Theme.bg-hover
+            : (root.active ? Theme.select-wash(0.16) : transparent);
+        animate background { duration: 120ms; easing: ease-out; }
     }
 
     // Layer 2 — breathing pulse, only while `breathe=true`.
@@ -285,8 +329,8 @@ component IconBtn inherits Rectangle {
     Text {
         text: root.icon;
         font-family: "Material Icons";
-        color: root.icon-color;
-        font-size: Theme.fs-md;
+        color: root.active ? root.active-icon-color : root.icon-color;
+        font-size: root.icon-size;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -499,11 +543,18 @@ export component AppWindow inherits Window {
     in property <float> swap-percent;
     in property <string> mem-detail;
     in property <string> swap-detail;
+    in property <bool> gpu-available;
+    in property <float> gpu-percent;
+    in property <string> gpu-detail;
+    in property <bool> gpu-percent-na;
     // Dual network panel.  "top" follows the active tab (remote NIC on a
     // session tab, local on the welcome tab); "bot" is always the local machine.
     in property <string> net-top-up;        // ↑ tx rate text
     in property <string> net-top-down;      // ↓ rx rate text
     in property <[float]> net-top-history;
+    // The same series as an SVG polyline (1000 × 18 viewbox), built by Rust
+    // because Slint can't repeat Path elements with `for`.
+    in property <string> net-top-path;
     in property <string> net-bot-up;
     in property <string> net-bot-down;
     in property <[float]> net-bot-history;
@@ -512,6 +563,12 @@ export component AppWindow inherits Window {
     in property <bool> net-show-selector;   // only on a live session tab
     in property <[DiskInfo]> disks;         // active tab's filesystem usage
     in property <string> app-version;       // from Rust: env!("CARGO_PKG_VERSION")
+    // A remote desktop has no CPU/memory/disk figures to show — nothing on the
+    // far side to ask — so the panel switches to the session's own telemetry.
+    in property <bool> remote-session: false;
+    in property <string> session-resolution;   // e.g. "1374 × 1040"
+    in property <string> session-fps;          // e.g. "58 fps"
+    in property <string> net-top-label;        // names the top graph when it is not the server NIC
     callback select-net-iface(string);
 
     // --- Top-right popups --------------------------------------------------
@@ -580,11 +637,25 @@ export component AppWindow inherits Window {
         root.custom-titlebar ? 3 * 46px + 16px : root.dock-right-gap + 4px;
     property <length> toolbar-y-off:
         root.custom-titlebar ? 0px : root.dock-top-gap;
+    // Vertical placement: the icons must sit on the tab strip's centre line.
+    //
+    // Custom title bar (Windows/Linux): 38px bar, 26px button → 6px inset.
+    //
+    // Native title bar (macOS, #579): the tab strip is NOT directly under the
+    // 28px reserved title-bar strip — the central area is a floating card inset
+    // by `central-inset-top` (10px), so the strip really starts at
+    // titlebar-inset + 10. Centring on `titlebar-inset` alone left every icon
+    // 10px high, straddling the strip's top edge. The popups follow the same
+    // shift so they stay anchored under their buttons.
     property <length> toolbar-y:
-        (root.custom-titlebar ? 6px : 5px + root.titlebar-inset) + root.toolbar-y-off;
+        (root.custom-titlebar
+            ? 6px
+            : root.central-inset-top + 5px + root.titlebar-inset + Theme.signal-band-h) + root.toolbar-y-off;
     // Top edge of the Settings / Transfers popups anchored under the icons.
     property <length> toolbar-popup-y:
-        (root.custom-titlebar ? 40px : 40px + root.titlebar-inset) + root.toolbar-y-off;
+        (root.custom-titlebar
+            ? 40px
+            : root.central-inset-top + 40px + root.titlebar-inset + Theme.signal-band-h) + root.toolbar-y-off;
     in-out property <bool> about-open: false;     // centered About dialog
     callback open-repo();                          // open the project's GitHub page
     in-out property <bool> shortcuts-open: false; // centered keyboard-shortcuts dialog (#103)
@@ -634,6 +705,9 @@ export component AppWindow inherits Window {
     // stay here as the live data source shared with that window (#23).
     callback open-processes();
     in-out property <bool> process-window-open: false;
+    // Mirrors ProcWindow's search box so the periodic process refresh keeps
+    // producing the same filtered rows (see sidebar.rs::refresh_process_model).
+    in-out property <string> proc-search;
     in property <bool> proc-available;       // a live remote session is active
     in property <[ProcRow]> proc-list;       // top remote processes by CPU
     callback open-system-info();
@@ -645,6 +719,7 @@ export component AppWindow inherits Window {
     in property <[SysInfoRow]> sys-overview-rows;
     in property <[SysInfoRow]> sys-cpu-info-rows;
     in property <[SysInfoRow]> sys-gpu-info-rows;
+    in property <[SysInfoRow]> sys-gpu-live-rows;
     in property <[SysInfoRow]> sys-cpu-usage-rows;
     in property <[SysInfoRow]> sys-memory-rows;
     in property <[SysInfoRow]> sys-swap-rows;
@@ -665,11 +740,32 @@ export component AppWindow inherits Window {
     in property <[string]> command-history;          // oldest first (newest last, #113)
     in property <[string]> history-view;             // filtered dropdown, oldest first (newest last, #101)
     in property <[string]> history-preview;          // history-view flattened to one line each (#419)
+    in property <[bool]> history-is-command;         // row is a $PATH command, not history (#583)
     callback run-command(string /* tab-id */, string /* cmd */, bool /* to-all */, bool /* send-enter */);
+    // Command-bar remote path picker (#251): browse the session's folders and
+    // insert a path into the command input.
+    callback pick-remote-path(string /* tab-id */);
+    callback pick-remote-entry(string /* tab-id */, string /* path */, bool /* is-dir */);
+    callback close-picker(string /* tab-id */);
+    // A command with `#{name}` placeholders (#251) opens this dialog first; the
+    // values line up with `param-names`, and confirming sends the resolved
+    // command exactly as `run-command` would have.
+    in-out property <bool> param-prompt-open: false;
+    in-out property <[string]> param-names;
+    in-out property <[string]> param-values;
+    callback submit-command-params([string] /* values */);
+    callback cancel-command-params();
     callback copy-text(string);                 // copy a history command (#96)
     callback delete-history(int /* index */);   // remove a history entry (#96)
     callback delete-history-cmd(string /* cmd */);   // remove a history entry by command (#101)
-    callback search-history(string /* query */);     // filter the history dropdown (#101)
+    callback search-history(string /* query */, bool /* include-commands */);
+    // Terminal prompt-line completion popup (#583 follow-up): accept row N of
+    // this tab's candidate list, or hide it for the word on screen.
+    callback accept-hint(string /* tab-id */, int /* index */);
+    callback dismiss-hint(string /* tab-id */);
+    // Password picker on the terminal line: fill from Settings › Credentials.
+    callback use-credential(string /* tab-id */, string /* credential id */);
+    callback dismiss-auth(string /* tab-id */);
     in-out property <bool> quick-cmd-manage-open: false;  // manage dialog
     in-out property <length> qcm-dialog-width: 560px;
     in-out property <length> qcm-dialog-height: 560px;
@@ -700,9 +796,21 @@ export component AppWindow inherits Window {
     in property <[TransferInfo]> transfers; // download/upload records (newest first)
     in property <[string]> about-libs;      // open-source libraries used
     in-out property <bool> lang-en: false;  // current UI language (false = 中文)
+    // Credentials the terminal's password picker can offer. Rust fills this
+    // from Settings › Credentials (password entries only); the secrets stay in
+    // Rust and never appear here.
+    in property <[CredChoice]> cred-choices;
     // Two-way binding to Theme.dark — Rust reads/writes this property and
     // Slint propagates it to every widget that references Theme colours.
     in-out property <bool> dark-mode <=> Theme.dark;
+    // Light/dark preference (#646): "system" follows the OS appearance,
+    // "light" / "dark" pin one. Persisted by Rust; the sidebar toggle writes
+    // light/dark here so the settings choice stays in step.
+    in-out property <string> theme-pref: "system";
+    callback set-theme-pref(string);
+    // Internal (#646): the OS appearance changed while the preference is
+    // "system", so Rust applies it without going through the settings page.
+    callback apply-system-theme(bool /* dark */);
     // Keep Slint's std-widgets (LineEdit / Button / ComboBox in the dialogs) in
     // step with our theme — otherwise in light mode they keep the platform/dark
     // palette and their text/borders blend into the light dialog background.
@@ -737,12 +845,27 @@ export component AppWindow inherits Window {
     callback set-renderer-mode(string);                    // applies next launch (#280)
     // Wallpaper / immersive theming — Rust drives these from the wallpaper module.
     in-out property <image> wallpaper-img <=> Theme.wallpaper;
+    in-out property <image> wallpaper-blurred <=> Theme.wallpaper-blurred;
+    in-out property <bool> wallpaper-frost <=> Theme.wallpaper-frost;
+    // Appearance skin (0 classic, 1 signal, 2 aurora, 3 chrome). Rust sets it
+    // from the colour-theme preset, so the material always matches the palette.
+    in-out property <int> skin <=> Theme.skin;
+    callback set-wallpaper-frost(bool);            // toggle + persist frosted glass
     in-out property <bool> wallpaper-active <=> Theme.wallpaper-active;
     in-out property <color> wp-accent <=> Theme.wp-accent;
     in-out property <color> wp-tint <=> Theme.wp-tint;
-    // User-adjustable wallpaper overlay opacity (0.30–1.00), persisted.
+    // The one background opacity every window/page shares (0 = wallpaper fully
+    // visible, 1 = fully covered). Persisted and shown as the "Wallpaper
+    // transparency" percentage in Settings.
     in-out property <float> wallpaper-overlay <=> Theme.panel-alpha;
     callback persist-wallpaper-overlay(float);
+    // Keep dialogs, menus and editors opaque over a wallpaper (readability).
+    in-out property <bool> opaque-popups <=> Theme.opaque-popups;
+    callback persist-opaque-popups(bool);
+    // Panel layout style (Settings › Wallpaper & theme): rounded floating
+    // cards separated by gaps, or square panels divided by 1px lines.
+    in-out property <bool> flat-panels <=> Theme.flat-panels;
+    callback set-flat-panels(bool);
     // Colour theme presets + the immersive-colours switch (Settings ›
     // Wallpaper & theme). Rust fills the palettes from the chosen preset.
     in-out property <ThemePalette> theme-palette-dark <=> Theme.palette-dark;
@@ -754,6 +877,8 @@ export component AppWindow inherits Window {
     callback set-color-theme(string);
     callback set-color-theme-custom(string) -> bool;
     callback set-immersive-colors(bool);
+    // Settings search box (Rust: settings_search.rs).
+    callback search-settings(string /* query */, bool /* lang-en */) -> [SettingsHit];
     // Terminal colour schemes (Settings › Terminal colours): one for dark mode,
     // one for light. Rust fills the Theme colours and the picker list.
     in-out property <TermColors> term-colors-dark <=> Theme.term-colors-dark;
@@ -840,7 +965,9 @@ export component AppWindow inherits Window {
     callback toggle-zen-key();
     // Always ask where to save on each download (#87); default off.
     in-out property <bool> download-always-ask: false;
+    in-out property <bool> download-resume: false;
     callback set-download-always-ask(bool);        // apply + persist
+    callback set-download-resume(bool);        // apply + persist
     // Session logging (#265): global default + where files go.
     in-out property <bool> session-log-enabled: false;
     in-out property <string> session-log-dir;          // effective folder
@@ -852,9 +979,13 @@ export component AppWindow inherits Window {
     in-out property <bool> paste-confirm-enabled: true;
     in-out property <bool> right-click-copy: false;
     callback set-right-click-copy(bool);
+    in-out property <bool> osc52-clipboard: true;   // #605
+    callback set-osc52-clipboard(bool);
     callback set-paste-confirm-enabled(bool);
     in-out property <bool> extra-paste-shortcuts-enabled: true;
     callback set-extra-paste-shortcuts-enabled(bool);
+    in-out property <bool> prompt-hint-enabled: true;
+    callback set-prompt-hint-enabled(bool);
     // SSH keepalive (Settings › Connection, #515).
     in-out property <bool> ssh-keepalive-enabled: true;
     in-out property <int> ssh-keepalive-interval: 30;
@@ -898,9 +1029,11 @@ export component AppWindow inherits Window {
     in-out property <bool> mcp-use-saved-credentials: true;
     in-out property <bool> mcp-allow-commands: true;
     in-out property <bool> mcp-allow-file-transfers: true;
+    in-out property <bool> mcp-allow-sudo: false;     // #614
+    in-out property <bool> mcp-audit-enabled: true;   // #614
     // MCP client config snippet shown in Settings › MCP (set by Rust).
     in property <string> mcp-config-json;
-    callback set-mcp-permissions(bool, bool, bool, bool);
+    callback set-mcp-permissions(bool, bool, bool, bool, bool, bool);
     callback add-wsl-profile(string, string, string);
     callback remove-wsl-profile(string);
     callback pick-wsl-directory();
@@ -916,6 +1049,8 @@ export component AppWindow inherits Window {
     // Welcome sidebar collapsed to the edge icon strip (IDEA-style), persisted.
     in-out property <bool> welcome-collapsed: false;
     callback set-welcome-collapsed(bool);          // apply + persist
+    in-out property <bool> auto-collapse-home: false;
+    callback set-auto-collapse-home(bool);
     in-out property <bool> collapse-sftp-default: false;
     callback set-collapse-sftp-default(bool);      // apply + persist
     in-out property <bool> sftp-collapsed: false;       // (legacy global; per-tab now)
@@ -977,10 +1112,13 @@ export component AppWindow inherits Window {
     // Group create / rename dialog (#41).
     in-out property <bool> group-dialog-open: false;
     in-out property <string> group-dialog-orig;    // "" = create, else rename
+    // Create inside this folder path ("" = top level) (#590).
+    in-out property <string> group-dialog-parent;
     in-out property <string> group-dialog-name;
     in-out property <string> group-dialog-error;
     callback delete-group(string /* name */);
-    callback submit-group(string /* orig */, string /* name */) -> string;
+    callback move-group(string /* path */, int /* dir */);
+    callback submit-group(string /* orig */, string /* parent */, string /* name */) -> string;
     callback toggle-theme();               // flip dark ↔ light
     // Session sync / broadcast input (#78 pt.4): mirror keystrokes to every
     // online session. Default off (it types into ALL sessions at once).
@@ -1005,9 +1143,37 @@ export component AppWindow inherits Window {
     callback save-webdav-settings(bool, string, string, string, string, bool);
     callback webdav-upload();
     callback webdav-download();
+    // Backup & restore (#604).
+    in-out property <bool> backup-connections: true;
+    in-out property <bool> backup-credentials: true;
+    in-out property <bool> backup-quick: true;
+    in-out property <bool> backup-prefs: true;
+    in-out property <bool> backup-secrets: false;
+    in-out property <string> backup-passphrase;
+    in-out property <string> backup-passphrase2;
+    in-out property <string> backup-inventory;
+    in-out property <string> backup-status;
+    in-out property <bool> backup-busy;
+    in-out property <bool> restore-loaded;
+    in-out property <bool> restore-locked;
+    in-out property <string> restore-passphrase;
+    in-out property <string> restore-preview;
+    in-out property <int> restore-conflicts;
+    in-out property <bool> restore-overwrite;
+    callback backup-page-opened();
+    callback backup-export-file();
+    callback backup-export-webdav();
+    callback restore-open-file();
+    callback restore-from-webdav();
+    callback restore-unlock();
+    callback restore-apply(bool);
+    callback restore-cancel();
+    // Rust-only: a worker thread finished loading or unlocking a backup.
+    callback backup-worker-done();
     in-out property <length> sftp-panel-height: 220px; // shared; lets Rust locate the drop zone
     in-out property <length> sftp-panel-width: 380px;  // SFTP extent when docked left/right
     in-out property <string> sftp-dock: "bottom";      // SFTP dock edge, shared across tabs
+    changed sftp-dock => { root.dock-layout-changed(); }
     // Split (local/remote) view state, remembered across restarts (#532).
     in-out property <bool> sftp-split-enabled: false;
     in-out property <string> sftp-last-local-dir;       // last local folder shown
@@ -1067,6 +1233,11 @@ export component AppWindow inherits Window {
     // or command bar) and can be dragged to split like any other tab.
     in-out property <bool> editor-embedded: false;
     callback set-editor-embedded(bool);       // apply + persist
+    // Settings › SFTP › External editor (#553).
+    in-out property <string> external-editor;
+    in-out property <string> external-editor-args;
+    callback set-external-editor(string, string);
+    callback pick-external-editor();
     in property <[EditorDoc]> editor-docs;
     callback open-editor-tab(string /* owner tab */, string /* path */, string /* name */,
                              string /* content */, bool /* readonly */);
@@ -1089,15 +1260,37 @@ export component AppWindow inherits Window {
     in property <[LaunchItem]> agents;
     // Settings → AI agents: user-defined launchers for undetected agents.
     in property <[CustomAgentInfo]> custom-agents;
+    // Settings → AI agents: the folder every launcher starts in (#629).
+    in property <string> agent-directory;
+    // Folders the working-folder popup recorded per agent.
+    in property <[AgentFolderRecordInfo]> agent-folder-records;
     in-out property <string> agent-new-name;
     in-out property <string> agent-new-command;
     in-out property <string> agent-new-directory;
     callback add-custom-agent(string, string, string);
     callback remove-custom-agent(string);
     callback pick-agent-directory();
+    callback pick-agent-default-directory();
+    callback clear-agent-default-directory();
+    callback remove-agent-folder-record(string, string);
+    callback clear-agent-folder-records(string);
     // Settings → Local shells (#533, #538): detected + user-defined shells.
     in property <[CustomShellInfo]> custom-shells;
-    in property <string> detected-shells;
+    // Built-in / detected launchers, editable in Settings (#612).
+    in property <[BuiltinLauncherInfo]> builtin-shells;
+    in property <[BuiltinLauncherInfo]> builtin-agents;
+    in-out property <string> shell-edit-id;
+    in-out property <bool> shell-edit-builtin;
+    in-out property <string> agent-edit-id;
+    in-out property <bool> agent-edit-builtin;
+    in-out property <bool> launchers-scanning;
+    callback edit-launcher(string);
+    callback update-shell(string, string, string, string, string);
+    callback update-agent(string, string, string, string);
+    callback set-launcher-hidden(string, bool);
+    callback reset-launchers(string);
+    // Rust-only: a re-scan finished; refresh every window.
+    callback launchers-rescanned();
     in-out property <string> shell-new-name;
     in-out property <string> shell-new-program;
     in-out property <string> shell-new-args;
@@ -1106,6 +1299,20 @@ export component AppWindow inherits Window {
     callback remove-custom-shell(string);
     callback pick-shell-program();
     callback pick-shell-directory();
+    // Settings → Credentials (#526): saved SSH logins shared by sessions.
+    in property <[CredentialInfo]> credentials;
+    in-out property <string> cred-edit-id;
+    in-out property <string> cred-new-name;
+    in-out property <string> cred-new-user;
+    in-out property <string> cred-new-auth: "password";
+    in-out property <string> cred-new-password;
+    in-out property <string> cred-new-key-path;
+    in-out property <string> cred-status;
+    callback save-credential(string, string, string, string, string, string);
+    callback edit-credential(string);
+    callback cancel-credential-edit();
+    callback remove-credential(string);
+    callback pick-credential-key();
     // Rebuild the launch menu, the "agents" group and the settings list.
     callback refresh-agent-launchers();
     // Settings page to show when the panel opens (see InterfacePanel).
@@ -1117,6 +1324,12 @@ export component AppWindow inherits Window {
     in property <int> sessions-revision: 0;
     in-out property <string> host-search-query;
     callback host-search-changed(string);
+    // Recent connections (see recents.rs): the card in the empty main area of
+    // the welcome-sidebar layout, the shelf on the full welcome page.
+    in property <[RecentSession]> recent-sessions;
+    callback remove-recent(string /* session-id */);
+    callback clear-recents();
+    callback refresh-recents();   // minute tick: age the relative times
 
     // --- Tabs --------------------------------------------------------------
     in property <[TabInfo]> tabs;
@@ -1130,6 +1343,13 @@ export component AppWindow inherits Window {
     in property <[DividerGeomInfo]> dock-dividers;
     // Central content rect (the terminal) left over after every edge stack is
     // carved off; gaps are the taken thickness on each side.
+    // Set by Rust when the active SFTP panel shares the collapsed resource
+    // panel's edge column (#616): `sftp-merged` while either state applies,
+    // `sftp-merged-expanded` while the SFTP panel is open and drawing over
+    // that column (the resource strip is then gone and the SFTP toolbar offers
+    // the way back).
+    in-out property <bool> sftp-merged: false;
+    in-out property <bool> sftp-merged-expanded: false;
     in-out property <length> dock-central-x: 0px;
     in-out property <length> dock-central-y: 0px;
     in-out property <length> dock-central-w: 1200px;
@@ -1138,6 +1358,14 @@ export component AppWindow inherits Window {
     property <length> dock-right-gap: root.width - root.dock-central-x - root.dock-central-w;
     property <length> dock-top-gap: root.dock-central-y;
     property <length> dock-bottom-gap: root.height - root.dock-central-y - root.dock-central-h;
+    // The tab/terminal area is a floating card like the docked panels (#560):
+    // inset from the central rect toward window edges, flush where a docked
+    // panel's own inset already makes the gap. Set by Rust (panes.rs), which
+    // also uses them to hit-test the terminals.
+    in-out property <length> central-inset-left: 10px;
+    in-out property <length> central-inset-top: 10px;
+    in-out property <length> central-inset-right: 10px;
+    in-out property <length> central-inset-bottom: 10px;
     callback stack-split-drag(string /* edge */, int /* index */, float /* pos */);
     // Reports the real dock-area size (window minus title bar): the Rust dock
     // engine must measure in THIS frame, not the window frame, or every panel
@@ -1152,6 +1380,21 @@ export component AppWindow inherits Window {
     callback panel-extent-drag(int /* panel index */, float /* pos */);
     in-out property <string> active-tab-id: "welcome";
     in property <[TerminalState]> terminals;
+    // RDP tabs (#558): one row per rdp-* tab, carrying both the card and the
+    // latest decoded frame, so the desktop is painted inside the tab.
+    in property <[RdpTabState]> rdp-tabs;
+    callback rdp-reconnect(string /* tab-id */);
+    callback rdp-disconnect(string /* tab-id */);
+    callback rdp-pointer-moved(string, int /* x */, int /* y */, int /* buttons */);
+    callback rdp-pointer-pressed(string, int, int, int);
+    callback rdp-pointer-released(string, int, int, int);
+    callback rdp-pointer-cancelled(string);
+    callback rdp-wheel(string, int, int, float /* delta-x */, float /* delta-y */);
+    callback rdp-zoom(string, int, int, int /* notches */);
+    // The pane's size in logical pixels: the session resizes the desktop to it.
+    callback rdp-resize(string, int, int);
+    callback rdp-key-text(string, string /* text */, bool /* down */, int /* modifiers */);
+    callback rdp-key-special(string, int /* key id */, bool /* down */);
 
     // --- Dialog state ------------------------------------------------------
     in-out property <bool> dialog-open: false;
@@ -1166,6 +1409,11 @@ export component AppWindow inherits Window {
     in-out property <string> dialog-key-path;
     in-out property <string> dialog-key-inline;
     in-out property <bool> dialog-key-inline-mode: false;
+    // Saved credentials for the SSH login picker (#526); row 0 = none.
+    in property <[string]> credential-choices;
+    in property <[string]> credential-ids;
+    in-out property <string> dialog-credential-id;
+    in-out property <int> dialog-credential-index: 0;
     in-out property <string> dialog-proxy-type: "none";  // "none" | "socks5" | "http"
     in-out property <string> dialog-proxy-hostport;
     in-out property <string> dialog-group;
@@ -1182,6 +1430,9 @@ export component AppWindow inherits Window {
     callback update-jump(int, int);
     callback delete-jump(int);
     callback move-jump(int, int);
+    in-out property <bool> dialog-x11-forwarding-enabled: false;
+    in-out property <string> dialog-x11-display: "";
+    in-out property <string> dialog-x11-xauthority: "";
     in-out property <string> dialog-kind: "ssh";
     in-out property <string> dialog-serial-port;
     // Existing serial port names (from Rust) for the dialog's serial port dropdown.
@@ -1193,6 +1444,7 @@ export component AppWindow inherits Window {
     in-out property <string> dialog-flow: "none";
     // Windows logon domain for an RDP session ("" = none).
     in-out property <string> dialog-rdp-domain;
+    in-out property <bool> dialog-rdp-use-system-client: false;
     // "fullscreen" | "custom" | "<width>x<height>" plus the custom size.
     in-out property <string> dialog-rdp-resolution: "1280x720";
     in-out property <string> dialog-rdp-width: "1280";
@@ -1233,12 +1485,14 @@ export component AppWindow inherits Window {
         root.hostkey-prompt-open ? ModalKind.host-key :
         root.confirm-delete-open ? ModalKind.delete-confirm :
         root.paste-confirm-open ? ModalKind.paste-confirm :
+        root.param-prompt-open ? ModalKind.command-params :
         root.qcg-open ? ModalKind.command-group :
         root.sftp-prompt-open ? ModalKind.sftp-prompt :
         root.chmod-open ? ModalKind.permissions :
         root.tab-rename-open ? ModalKind.tab-rename :
         root.group-dialog-open ? ModalKind.group :
         root.batch-import-open ? ModalKind.batch-import :
+        root.agent-dir-open ? ModalKind.agent-dir :
         root.dialog-open ? ModalKind.session :
         root.quick-cmd-manage-open ? ModalKind.quick-commands :
         root.interface-open ? ModalKind.settings :
@@ -1264,6 +1518,16 @@ export component AppWindow inherits Window {
     in-out property <bool> batch-import-open: false;  // text batch-import dialog (#150)
     in-out property <string> batch-import-text;       // the textarea content
     callback batch-import-confirm(string /* pasted text */);
+    // Working-folder picker for a detected agent launcher. `agent-dir-history`
+    // holds that agent's recent folders, newest first; the first one is
+    // preselected by Rust.
+    in-out property <bool> agent-dir-open: false;
+    in-out property <string> agent-dir-agent;      // display name of the agent
+    in-out property <string> agent-dir-current;    // the folder that will be used
+    in-out property <[string]> agent-dir-history;
+    callback agent-dir-confirm();
+    callback agent-dir-cancel();
+    callback agent-dir-browse();                   // native folder picker
     // Multi-line terminal paste safety prompt (#262).
     in-out property <bool> paste-confirm-open: false;
     in-out property <string> paste-confirm-tab;
@@ -1278,6 +1542,9 @@ export component AppWindow inherits Window {
     callback edit-session(string /* session-id */);
     callback duplicate-session(string /* session-id */);
     callback move-session(string /* session-id */, string /* group */);
+    // Quick Connect label colours (#561): "#rrggbb", or "" to clear.
+    callback set-session-color(string /* session-id */, string /* color */);
+    callback set-group-color(string /* group */, string /* color */);
     callback reorder-session(string /* session-id */, int /* dir: -1 up, 1 down */) -> bool;
     callback reorder-session-end();
     callback toggle-group(string /* group */);
@@ -1328,6 +1595,8 @@ export component AppWindow inherits Window {
     callback tab-rename-request(string /* tab-id */);
     // Save the ssh connection running in a local tab as a session (#501).
     callback tab-save-session(string /* tab-id */);
+    callback tab-serial-action(string /* tab-id */) -> int;
+    callback tab-serial-toggle(string /* tab-id */, int /* action */);
     // Session log from the tab menu (#535).
     callback tab-log-active(string /* tab-id */) -> bool;
     callback tab-log-toggle(string /* tab-id */);
@@ -1372,6 +1641,9 @@ export component AppWindow inherits Window {
     callback refresh-sidebar();
     changed active-tab-id => {
         root.refresh-sidebar();
+        // The newly active tab may carry its own SFTP panel / collapsed state,
+        // which decides whether it shares the resource strip (#616).
+        root.dock-layout-changed();
         // Closing the last session destroys the terminal's IME focus anchor
         // and nothing else re-claims focus — with no focused item, Slint
         // delivers keys nowhere, stranding the zen escape shortcut (and every
@@ -1409,6 +1681,7 @@ export component AppWindow inherits Window {
     callback sftp-tree-expand(string /* tab-id */, string /* path */);
     callback sftp-delete(string /* tab-id */, string /* path */);
     callback sftp-toggle-select(string /* tab-id */, int /* row */);   // (#100)
+    callback sftp-check-all(string /* tab-id */, bool /* check */);    // (#566)
     callback sftp-select-range(string /* tab-id */, int /* from */, int /* to */); // Shift+click
     // SFTP path bookmarks + recent folders (#500), stored per session.
     callback sftp-record-visit(string /* tab-id */, string /* path */);
@@ -1421,10 +1694,17 @@ export component AppWindow inherits Window {
     callback sftp-delete-selected(string /* tab-id */);               // (#100)
     callback sftp-copy-to-target(string /* tab-id */, string /* remote-path */, string /* target-tab-id */);
     callback sftp-copy-selected-to-target(string /* tab-id */, string /* target-tab-id */);
+    // Remote → remote inside one session (#611): drag onto a folder moves, the
+    // Copy/Paste pair copies within the same connection.
+    callback sftp-move-into(string /* tab-id */, string /* remote-path */, string /* remote-dir */);
+    callback sftp-move-selected-into(string /* tab-id */, string /* remote-dir */);
+    callback sftp-copy-remote(string /* tab-id */, string /* remote-path */);
+    callback sftp-copy-remote-selected(string /* tab-id */);
     callback sftp-view(string /* tab-id */, string /* path */);
     callback sftp-edit(string /* tab-id */, string /* path */);
     callback sftp-open-external(string /* tab-id */, string /* path */);
     callback sftp-edit-external(string /* tab-id */, string /* path */);
+    callback sftp-open-with(string /* tab-id */, string /* path */, bool /* edit */);
     callback sftp-sort-request(string /* tab-id */, string /* key */);
     callback sftp-clear-sort(string /* tab-id */);
     callback tunnel-add(string /* tab-id */, string /* name */, string /* kind */, string /* bind */, string /* bind-port */, string /* host */, string /* host-port */, bool /* save */, bool /* auto-start */);
@@ -1451,6 +1731,7 @@ export component AppWindow inherits Window {
     callback sftp-local-refresh(string /* tab-id */);
     callback sftp-local-open(string /* tab-id */, string /* local-path */);  // OS default app
     callback sftp-local-toggle-select(string /* tab-id */, int /* row */);
+    callback sftp-local-check-all(string /* tab-id */, bool /* check */);
     callback sftp-local-select-range(string /* tab-id */, int /* from */, int /* to */);
     callback sftp-local-copy-path(string /* local-path */);
     callback sftp-local-upload(string /* tab-id */, string /* local-path */);
@@ -1471,6 +1752,11 @@ export component AppWindow inherits Window {
     callback sftp-local-toggle-hidden(string /* tab-id */);
     callback sftp-local-sort(string /* tab-id */, string /* column */);
     callback sftp-local-set-filter(string /* tab-id */, string /* text */);
+    callback sftp-set-filter(string /* tab-id */, string /* text */);
+    // Path completion: the split-view / toolbar path fields ask Rust to list
+    // the folder being completed (remote through SFTP, local on a thread).
+    callback sftp-complete-path(string /* tab-id */, string /* text */);
+    callback sftp-local-complete-path(string /* tab-id */, string /* text */);
     callback sftp-local-remove-recent(string /* tab-id */, string /* path */);
     callback sftp-local-move-bookmark(string /* tab-id */, string /* path */, int /* delta */);
     callback sftp-local-reveal(string /* tab-id */);
@@ -1509,6 +1795,8 @@ export component AppWindow inherits Window {
     callback terminal-scroll-to(string /* tab-id */, int /* offset */); // scrollbar drag (#103)
     // Mouse event forwarded to a mouse-tracking TUI app (#terminal-mouse).
     callback terminal-mouse(string /* tab-id */, int /* kind */, int /* button */, int /* row */, int /* col */) -> bool;
+    // Terminal gained/lost focus, for DECSET ?1004 focus reporting.
+    callback terminal-focus(string /* tab-id */, bool /* focused */);
     // Drag-selection lifecycle (grid row/col coordinates).
     callback term-select-start(string /* tab-id */, int /* row */, int /* col */, bool /* ctrl */, bool /* shift */);
     callback term-select-update(string /* tab-id */, int /* row */, int /* col */);
@@ -1523,8 +1811,118 @@ export component AppWindow inherits Window {
         x: 0; y: 0;
         width: parent.width;
         height: parent.height;
-        source: Theme.wallpaper;
+        source: Theme.wallpaper-backdrop;
         image-fit: cover;
+    }
+    // Light/dark wash over the wallpaper (blurred in frosted-glass mode; a
+    // fainter veil in transparency mode) — tames bright wallpapers in the gaps.
+    if Theme.wallpaper-active : Rectangle {
+        x: 0; y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: Theme.frost-wash;
+    }
+
+    // Appearance-skin backdrop — painted over the wallpaper, because a styled
+    // skin has to look the same whatever image the user picked. Static
+    // gradients only: large animated fills are what makes the software
+    // renderer drop frames, so movement stays in the small signal strip and in
+    // hover/state transitions.
+    // The three backdrops are transcribed from the design board's mockups,
+    // not re-interpreted: same base colours, same blob geometry (the board's
+    // .wp layer is inset -14% and 62% opaque), same 104° chrome sheen.
+    if Theme.skin-signal : Rectangle {
+        x: 0; y: 0;
+        width: parent.width;
+        height: parent.height;
+        // .sig { background:#0a0c0f } — one flat ink, no haze. The skin's
+        // character comes from the strip and the accent, not from a glow.
+        // With a wallpaper active every skin keeps its decoration but drops its
+        // opaque fill, so the user's background shows through in all of them.
+        background: Theme.wallpaper-active ? transparent : (Theme.dark ? #0a0c0f : #efe9dd);
+    }
+    if Theme.skin-aurora : Rectangle {
+        x: 0; y: 0;
+        width: parent.width;
+        height: parent.height;
+        // Over a wallpaper the base goes transparent; the aurora blobs stay on top.
+        background: Theme.wallpaper-active ? transparent : (Theme.dark ? #070b0a : #e4e8e1);
+        // .aur .wp is inset -14% and blurred 42px at 62% opacity. Without
+        // runtime blur the softness has to be baked into six gradient stops,
+        // and the blobs have to be oversized so their edges never land inside
+        // the window — that oversized falloff is what "drift" looks like.
+        Rectangle {
+            x: -parent.width * 0.16; y: -parent.height * 0.36;
+            width: parent.width * 0.84; height: parent.height * 0.98;
+            background: Theme.dark
+                ? @radial-gradient(circle, #f5a95cc4 0%, #f5a95c8c 18%, #f5a95c52 36%, #f5a95c26 54%, #f5a95c18 74%, #f5a95c00 100%)
+                : @radial-gradient(circle, #dd9a428c 0%, #dd9a4266 18%, #dd9a423c 36%, #dd9a421c 54%, #dd9a4212 74%, #dd9a4200 100%);
+        }
+        Rectangle {
+            x: parent.width * 0.34; y: -parent.height * 0.28;
+            width: parent.width * 0.88; height: parent.height * 0.96;
+            background: Theme.dark
+                ? @radial-gradient(circle, #5fd0a0b0 0%, #5fd0a07e 18%, #5fd0a04a 36%, #5fd0a020 54%, #5fd0a015 74%, #5fd0a000 100%)
+                : @radial-gradient(circle, #4a8f6a80 0%, #4a8f6a5c 18%, #4a8f6a36 36%, #4a8f6a18 54%, #4a8f6a0f 74%, #4a8f6a00 100%);
+        }
+        Rectangle {
+            x: parent.width * 0.00; y: parent.height * 0.30;
+            width: parent.width * 0.94; height: parent.height * 0.90;
+            background: Theme.dark
+                ? @radial-gradient(circle, #e05c8cb0 0%, #e05c8c7c 18%, #e05c8c48 36%, #e05c8c20 54%, #e05c8c16 74%, #e05c8c00 100%)
+                : @radial-gradient(circle, #c05a8078 0%, #c05a8056 18%, #c05a8032 36%, #c05a8016 54%, #c05a8010 74%, #c05a8000 100%);
+        }
+        // One low-alpha wash across the whole window: on a 6px panel seam the
+        // three blobs alone read as separate spotlights instead of one sky.
+        Rectangle {
+            x: 0; y: 0;
+            width: parent.width; height: parent.height;
+            background: Theme.dark
+                ? @linear-gradient(150deg, #f5a95c20 0%, #5fd0a018 46%, #e05c8c20 100%)
+                : @linear-gradient(150deg, #dd9a421c 0%, #7fae9318 46%, #c47a971c 100%);
+        }
+        // .aur .glow: a 1px light along the frame plus a faint inner bloom. On
+        // the light washes a white rule vanishes, so it becomes a dark one —
+        // still a frame edge, just the one that reads on that background.
+        Rectangle {
+            x: 0; y: 0;
+            width: parent.width; height: 1px;
+            background: Theme.dark ? #ffffff29 : #00000012;
+        }
+        Rectangle {
+            x: 0; y: 0;
+            width: parent.width; height: parent.height;
+            background: @radial-gradient(circle, #f5a95c00 55%, #f5a95c10 100%);
+        }
+    }
+    if Theme.skin-chrome : Rectangle {
+        x: 0; y: 0;
+        width: parent.width;
+        height: parent.height;
+        // .chr + .chr .body: paper at the top, cool aluminium at the bottom.
+        // Over a wallpaper the base goes transparent and the sheen stays.
+        background: Theme.wallpaper-active ? transparent : (Theme.dark
+            ? @linear-gradient(180deg, #1d2126 0%, #16181b 54%, #101214 100%)
+            : @linear-gradient(180deg, #f5f4f0 0%, #efeeea 48%, #e6e4dd 100%));
+        // .chr .sheen, 104°, at the board's own stops (0 → .55 white → .045
+        // black → .35 white → 0). One fixed reflection; no looping animation,
+        // because a full-window redraw every frame is exactly what the board's
+        // performance redline forbids.
+        Rectangle {
+            x: 0; y: 0;
+            width: parent.width; height: parent.height;
+            background: Theme.dark
+                ? @linear-gradient(104deg,
+                    #ffffff00 24%, #ffffff12 40%, #00000024 48%, #ffffff0f 56%, #ffffff00 66%)
+                : @linear-gradient(104deg,
+                    #ffffff00 24%, #ffffff8c 41%, #0000000b 48%, #ffffff59 55%, #ffffff00 66%);
+        }
+        // .chr .main: inset 0 1px 0 #fff — the milled top edge.
+        Rectangle {
+            x: 0; y: 0;
+            width: parent.width; height: 1px;
+            background: Theme.dark ? #ffffff26 : #ffffff;
+        }
     }
 
     // Zen (focus) mode keyboard toggle — same persist path as the Settings
@@ -1606,13 +2004,34 @@ export component AppWindow inherits Window {
             spacing: 0;
 
             // macOS immersive bar: a strip under the native traffic-light buttons.
-            // Frosted like the other panels (bg-panel) so it matches in both themes —
-            // a plain transparent strip would show the raw wallpaper here and look dark
-            // in light mode. Left as a plain reserve (no TouchArea) so macOS's own title
-            // bar keeps handling the window drag in this region.
+            // Without a wallpaper it is frosted like the other panels (bg-panel) so
+            // it matches in both themes; with one it turns transparent so the image
+            // reaches the top edge (see the background below). Left as a plain
+            // reserve (no TouchArea) so macOS's own title bar keeps handling the
+            // window drag in this region.
             if root.titlebar-inset > 0px : Rectangle {
                 height: root.titlebar-inset;
-                background: Theme.bg-panel;
+                // The board's title bar is its own gradient, one step above the
+                // window body, with a 1px rule underneath — that pair is what
+                // makes the signal strip below it read as a recessed channel.
+                // With a wallpaper it steps aside like every other surface, so
+                // the image covers the window all the way to the top edge.
+                background: root.wallpaper-active ? transparent : Theme.skin-signal
+                    ? (Theme.dark
+                        ? @linear-gradient(180deg, #111419 0%, #0d1014 100%)
+                        : @linear-gradient(180deg, #fbf7ef 0%, #f6f0e5 100%))
+                    : Theme.skin-chrome
+                    ? (Theme.dark
+                        ? @linear-gradient(180deg, #1f2329 0%, #171a1e 100%)
+                        : @linear-gradient(180deg, #fbfaf8 0%, #efeeea 100%))
+                    : Theme.skin-aurora
+                    ? (Theme.dark ? #070b09b3 : #f4f6f1b3)
+                    : Theme.bg-panel;
+                Rectangle {
+                    x: 0; y: parent.height - self.height;
+                    width: parent.width; height: 1px;
+                    background: Theme.skin-styled ? Theme.border-subtle : transparent;
+                }
             }
 
             // Immersive custom title bar (#119) — only on frameless platforms
@@ -1664,6 +2083,17 @@ export component AppWindow inherits Window {
                 }
             }
 
+            // Signal Room signature strip (skin 1 only). It sits in the layout
+            // flow between the title bar and the dock area, so the dock engine —
+            // which measures `dock-area` itself — shifts everything down with no
+            // Rust-side change. Height is 0 for every other skin, so their
+            // layout is untouched to the pixel.
+            if Theme.skin-signal && !root.term-fullscreen : SignalBand {
+                height: Theme.signal-band-h;
+                commands: root.net-top-path;
+                live: !root.zen-mode;
+            }
+
             // Dock area — fills below the title bar. The resource sidebar and the
             // central content are positioned by absolute geometry computed from
             // `sidebar-dock`, so the sidebar can sit on any window edge (#dock).
@@ -1703,6 +2133,11 @@ export component AppWindow inherits Window {
                 root.quick-panel-open && root.quick-panel-collapsed
                 && !dock-area.quick-merge-welcome && root.sidebar-collapsed
                 && root.quick-panel-dock == root.sidebar-dock;
+            // A folded SFTP panel docked on the same side as the collapsed
+            // resource panel rides in the same ToolStrip instead of opening a
+            // second 36px column inside the terminal (#616).
+            property <bool> sftp-in-strip:
+                root.sftp-merged && !root.sftp-merged-expanded;
             property <length> quick-outer-strip:
                 !root.hide-panels && root.quick-panel-open && root.quick-panel-collapsed
                     && !dock-area.quick-merge-welcome && !dock-area.quick-merge-sidebar
@@ -1775,7 +2210,8 @@ export component AppWindow inherits Window {
             // Collapsed resource panel → a ToolStrip icon bar at the same docked
             // edge (M5), anchored to the OUTER edge of dock-area so it lines up
             // with the 36px band the Rust dock engine reserves for it (#dock-stack).
-            if !root.hide-panels && root.sidebar-collapsed && !dock-area.combine-collapsed-tools && !dock-area.sidebar-strip-outside : ToolStrip {
+            if !root.hide-panels && root.sidebar-collapsed && !dock-area.combine-collapsed-tools && !dock-area.sidebar-strip-outside
+                && !(root.sftp-merged && root.sftp-merged-expanded) : ToolStrip {
                 x: root.sidebar-dock == "right"
                     ? parent.width - 36px - parent.quick-right
                     : parent.quick-left;
@@ -1789,8 +2225,10 @@ export component AppWindow inherits Window {
                     : 36px;
                 dock-edge: root.sidebar-dock;
                 glyph: "\u{E871}";   // dashboard — resource panel
-                show-second: dock-area.quick-merge-sidebar;
-                second-glyph: "\u{E3E7}";
+                show-second: dock-area.quick-merge-sidebar || dock-area.sftp-in-strip;
+                second-glyph: dock-area.quick-merge-sidebar ? "\u{E3E7}" : "\u{E2C7}";
+                show-third: dock-area.quick-merge-sidebar && dock-area.sftp-in-strip;
+                third-glyph: "\u{E2C7}";   // folder — SFTP
                 expand => {
                     root.sidebar-collapsed = false;
                     root.set-sidebar-collapsed(false);
@@ -1799,6 +2237,14 @@ export component AppWindow inherits Window {
                 expand-second => {
                     if (dock-area.quick-merge-sidebar) {
                         root.quick-panel-collapsed = false;
+                    } else if (dock-area.sftp-in-strip) {
+                        root.set-pane-sftp-collapsed(root.active-tab-id, false);
+                    }
+                    root.dock-layout-changed();
+                }
+                expand-third => {
+                    if (dock-area.quick-merge-sidebar && dock-area.sftp-in-strip) {
+                        root.set-pane-sftp-collapsed(root.active-tab-id, false);
                     }
                     root.dock-layout-changed();
                 }
@@ -1890,21 +2336,34 @@ export component AppWindow inherits Window {
                     edit-session(id) => { root.edit-session(id); }
                     duplicate-session(id) => { root.duplicate-session(id); }
                     move-session(id, group) => { root.move-session(id, group); }
+                    set-session-color(id, c) => { root.set-session-color(id, c); }
+                    set-group-color(g, c) => { root.set-group-color(g, c); }
                     reorder-session(id, dir) => { return root.reorder-session(id, dir); }
                     reorder-end => { root.reorder-session-end(); }
                     toggle-group(group) => { root.toggle-group(group); }
                     new-group => {
                         root.group-dialog-orig = "";
+                        root.group-dialog-parent = "";
                         root.group-dialog-name = "";
                         root.group-dialog-error = "";
                         root.group-dialog-open = true;
                     }
-                    edit-group(name) => {
-                        root.group-dialog-orig = name;
-                        root.group-dialog-name = name;
+                    new-subgroup(parent) => {
+                        root.group-dialog-orig = "";
+                        root.group-dialog-parent = parent;
+                        root.group-dialog-name = "";
                         root.group-dialog-error = "";
                         root.group-dialog-open = true;
                     }
+                    // Rename edits the folder's own name; it stays where it is (#590).
+                    edit-group(path, own-name) => {
+                        root.group-dialog-orig = path;
+                        root.group-dialog-parent = "";
+                        root.group-dialog-name = own-name;
+                        root.group-dialog-error = "";
+                        root.group-dialog-open = true;
+                    }
+                    move-group(g, dir) => { root.move-group(g, dir); }
                     delete-group(name) => { root.delete-group(name); }
                     remove-session(id) => { root.remove-session(id); }
                 }
@@ -2013,6 +2472,7 @@ export component AppWindow inherits Window {
                 swap-percent: root.swap-percent;
                 mem-detail: root.mem-detail;
                 swap-detail: root.swap-detail;
+                gpu-available: root.gpu-available; gpu-percent: root.gpu-percent; gpu-detail: root.gpu-detail; gpu-percent-na: root.gpu-percent-na;
                 net-top-up: root.net-top-up;
                 net-top-down: root.net-top-down;
                 net-top-history: root.net-top-history;
@@ -2022,6 +2482,10 @@ export component AppWindow inherits Window {
                 net-ifaces: root.net-ifaces;
                 net-selected: root.net-selected;
                 net-show-selector: root.net-show-selector;
+                net-top-label: root.net-top-label;
+                remote-session: root.remote-session;
+                session-resolution: root.session-resolution;
+                session-fps: root.session-fps;
                 disks: root.disks;
                 system-info-available: root.system-info-available;
                 proc-available: root.proc-available;
@@ -2140,6 +2604,17 @@ export component AppWindow inherits Window {
                 height: root.quick-panel-open && !root.quick-panel-collapsed && !parent.quick-horizontal
                     ? parent.height - parent.quick-h - parent.quick-sp : parent.height;
                 clip: true;
+                // The central card (#560): rounded and outlined like the docked
+                // panels' cards, the same 10px from the window edges, so every
+                // top edge lines up. Zen mode / terminal fullscreen keep the
+                // terminal edge to edge (Rust sets the insets to 0 there).
+                central-card := Rectangle {
+                    x: root.central-inset-left;
+                    y: root.central-inset-top;
+                    width: parent.width - root.central-inset-left - root.central-inset-right;
+                    height: parent.height - root.central-inset-top - root.central-inset-bottom;
+                    border-radius: root.hide-panels ? 0px : Theme.card-radius;
+                    clip: true;
                 // Split-pane area (v0.5): panes tile this rect; each pane has its own
                 // tab strip + active terminal / welcome. Rust flattens the split tree
                 // into `panes` for the size we report here.
@@ -2204,6 +2679,8 @@ export component AppWindow inherits Window {
                         tab-duplicate(id) => { root.tab-duplicate(id); }
                         tab-rename-request(id) => { root.tab-rename-request(id); }
                         tab-save-session(id) => { root.tab-save-session(id); }
+                        tab-serial-action(id) => { return root.tab-serial-action(id); }
+                        tab-serial-toggle(id, action) => { root.tab-serial-toggle(id, action); }
                         tab-log-active(id) => { return root.tab-log-active(id); }
                         tab-log-toggle(id) => { root.tab-log-toggle(id); }
                         tab-drag-move(id, ax, ay, own-strip) => {
@@ -2247,12 +2724,30 @@ export component AppWindow inherits Window {
                         }
                     }
 
+                    // Welcome-sidebar layout with nothing open: recent
+                    // connections fill the empty area, as many rows as fit.
+                    if pane.tabs.length == 0 && root.welcome-as-sidebar
+                        && root.recent-sessions.length > 0 : RecentsCard {
+                        width: parent.width;
+                        height: parent.height;
+                        max-rows: max(1, floor((parent.height - self.chrome-height) / self.row-height));
+                        items: root.recent-sessions;
+                        connect(id) => { root.connect-session(id); }
+                        remove(id) => { root.remove-recent(id); }
+                        clear => { root.clear-recents(); }
+                        refresh => { root.refresh-recents(); }
+                    }
+
                     // Welcome tab — fill the content area explicitly (some renderers
                     // don't auto-fill, which spread the header/card apart) (#dock).
                     if pane.active-id == "welcome" : Welcome {
                         width: parent.width;
                         height: parent.height;
                         sessions: root.sessions;
+                        recents: root.recent-sessions;
+                        remove-recent(id) => { root.remove-recent(id); }
+                        clear-recents => { root.clear-recents(); }
+                        refresh-recents => { root.refresh-recents(); }
                         import-hint: root.ssh-import-hint;
                         search-query <=> root.host-search-query;
                         sessions-revision: root.sessions-revision;
@@ -2263,21 +2758,34 @@ export component AppWindow inherits Window {
                         edit-session(id) => { root.edit-session(id); }
                         duplicate-session(id) => { root.duplicate-session(id); }
                         move-session(id, group) => { root.move-session(id, group); }
+                        set-session-color(id, c) => { root.set-session-color(id, c); }
+                        set-group-color(g, c) => { root.set-group-color(g, c); }
                         reorder-session(id, dir) => { return root.reorder-session(id, dir); }
                         reorder-end => { root.reorder-session-end(); }
                         toggle-group(group) => { root.toggle-group(group); }
                         new-group => {
                             root.group-dialog-orig = "";
+                            root.group-dialog-parent = "";
                             root.group-dialog-name = "";
                             root.group-dialog-error = "";
                             root.group-dialog-open = true;
                         }
-                        edit-group(name) => {
-                            root.group-dialog-orig = name;
-                            root.group-dialog-name = name;
+                        new-subgroup(parent) => {
+                            root.group-dialog-orig = "";
+                            root.group-dialog-parent = parent;
+                            root.group-dialog-name = "";
                             root.group-dialog-error = "";
                             root.group-dialog-open = true;
                         }
+                        // Rename edits the folder's own name; it stays where it is (#590).
+                        edit-group(path, own-name) => {
+                            root.group-dialog-orig = path;
+                            root.group-dialog-parent = "";
+                            root.group-dialog-name = own-name;
+                            root.group-dialog-error = "";
+                            root.group-dialog-open = true;
+                        }
+                        move-group(g, dir) => { root.move-group(g, dir); }
                         delete-group(name) => { root.delete-group(name); }
                         remove-session(id) => { root.remove-session(id); }
                         cycle-tab(reverse) => { root.cycle-tab(reverse); }
@@ -2295,6 +2803,8 @@ export component AppWindow inherits Window {
                         active: term.id == root.active-tab-id;
                         // Fullscreen also hides the status strip (#495).
                         zen-mode: root.hide-panels;
+                        // Popup menus keep themselves inside the window (#553).
+                        window-width: root.width;
                         width: term.id == pane.active-id ? parent.width : 0px;
                         height: term.id == pane.active-id ? parent.height : 0px;
                         tab-id: term.id;
@@ -2312,6 +2822,20 @@ export component AppWindow inherits Window {
                         scroll-offset: term.scroll-offset;
                         is-alt-screen: term.is-alt-screen;
                         mouse-tracked: term.mouse-tracked;
+                        hint-items: term.hint-items;
+                        accept-hint(index) => { root.accept-hint(term.id, index); }
+                        dismiss-hint() => { root.dismiss-hint(term.id); }
+                        hint-row: term.hint-row;
+                        hint-col: term.hint-col;
+                        auth-prompt: term.auth-prompt;
+                        cred-choices: root.cred-choices;
+                        lang-en: root.lang-en;
+                        use-credential(id) => { root.use-credential(term.id, id); }
+                        dismiss-auth() => { root.dismiss-auth(term.id); }
+                        open-credentials() => {
+                            root.interface-start-page = "credentials";
+                            root.interface-open = true;
+                        }
                         find-matches: term.find-matches;
                         find-current: term.find-current;
                         selection: term.selection;
@@ -2320,6 +2844,13 @@ export component AppWindow inherits Window {
                         sftp-panel-width: term.sftp-panel-width;
                         set-sftp-panel-width(v) => { root.set-pane-sftp-width(term.id, v); }
                         sftp-dock <=> root.sftp-dock;
+                        sftp-external-strip: root.sftp-merged && !root.sftp-merged-expanded;
+                        show-resource-expand: root.sftp-merged && root.sftp-merged-expanded;
+                        expand-resource() => {
+                            root.sidebar-collapsed = false;
+                            root.set-sidebar-collapsed(false);
+                            root.dock-layout-changed();
+                        }
                         sftp-collapsed: term.sftp-collapsed;
                         set-sftp-collapsed(v) => { root.set-pane-sftp-collapsed(term.id, v); }
                         sftp-saved-height: term.sftp-saved-height;
@@ -2335,6 +2866,9 @@ export component AppWindow inherits Window {
                         toggle-sftp-column(key) => { root.toggle-sftp-column(key); }
                         sftp-path: term.sftp-path;
                         sftp-entries: term.sftp-entries;
+                        sftp-filter: term.sftp-filter;
+                        sftp-suggestions: term.sftp-suggest.entries;
+                        sftp-local-suggestions: term.sftp-local-suggest.entries;
                         sftp-status: term.sftp-status;
                         sftp-loading: term.sftp-loading;
                         sftp-tree-nodes: term.sftp-tree-nodes;
@@ -2381,6 +2915,15 @@ export component AppWindow inherits Window {
                         sftp-local-set-filter(text) => {
                             root.sftp-local-set-filter(term.id, text);
                         }
+                        sftp-set-filter(text) => {
+                            root.sftp-set-filter(term.id, text);
+                        }
+                        sftp-complete-path(text) => {
+                            root.sftp-complete-path(term.id, text);
+                        }
+                        sftp-local-complete-path(text) => {
+                            root.sftp-local-complete-path(term.id, text);
+                        }
                         sftp-local-remove-recent(path) => {
                             root.sftp-local-remove-recent(term.id, path);
                         }
@@ -2405,11 +2948,22 @@ export component AppWindow inherits Window {
                         command-history: root.command-history;
                         history-view: root.history-view;
                         history-preview: root.history-preview;
+                        history-is-command: root.history-is-command;
                         run-command(cmd, all, send-enter) => { root.run-command(term.id, cmd, all, send-enter); }
+                        picker-open: term.picker-open;
+                        picker-path: term.picker-path;
+                        picker-entries: term.picker-entries;
+                        picker-loading: term.picker-loading;
+                        picker-message: term.picker-message;
+                        picker-insert: term.picker-insert;
+                        picker-insert-sequence: term.picker-insert-sequence;
+                        pick-remote-path() => { root.pick-remote-path(term.id); }
+                        pick-remote-entry(path, is-dir) => { root.pick-remote-entry(term.id, path, is-dir); }
+                        close-picker() => { root.close-picker(term.id); }
                         copy-text(t) => { root.copy-text(t); }
                         delete-history(i) => { root.delete-history(i); }
                         delete-history-cmd(c) => { root.delete-history-cmd(c); }
-                        search-history(q) => { root.search-history(q); }
+                        search-history(q, with-cmds) => { root.search-history(q, with-cmds); }
                         manage-quick-commands() => {
                             root.qcm-name = "";
                             root.qcm-command = "";
@@ -2462,6 +3016,7 @@ export component AppWindow inherits Window {
                         sftp-refresh(path) => { root.sftp-refresh(term.id, path); }
                         sftp-tree-expand(path) => { root.sftp-tree-expand(term.id, path); }
                         sftp-toggle-select(i) => { root.sftp-toggle-select(term.id, i); }
+                        sftp-check-all(on) => { root.sftp-check-all(term.id, on); }
                         sftp-select-range(a, b) => { root.sftp-select-range(term.id, a, b); }
                         sftp-bookmarks: term.sftp-bookmarks;
                         sftp-recent: term.sftp-recent;
@@ -2474,6 +3029,10 @@ export component AppWindow inherits Window {
                         sftp-download-selected() => { root.sftp-download-selected(term.id); }
                         sftp-copy-to-target(path, target) => { root.sftp-copy-to-target(term.id, path, target); }
                         sftp-copy-selected-to-target(target) => { root.sftp-copy-selected-to-target(term.id, target); }
+                        sftp-move-into(path, dir) => { root.sftp-move-into(term.id, path, dir); }
+                        sftp-move-selected-into(dir) => { root.sftp-move-selected-into(term.id, dir); }
+                        sftp-copy-remote(path) => { root.sftp-copy-remote(term.id, path); }
+                        sftp-copy-remote-selected() => { root.sftp-copy-remote-selected(term.id); }
                         // Confirm before deleting the checked entries (#100), reusing
                         // the delete-confirm dialog in batch mode.
                         sftp-delete-selected() => {
@@ -2493,6 +3052,7 @@ export component AppWindow inherits Window {
                         sftp-edit(path) => { root.sftp-edit(term.id, path); }
                         sftp-open-external(path) => { root.sftp-open-external(term.id, path); }
                         sftp-edit-external(path) => { root.sftp-edit-external(term.id, path); }
+                        sftp-open-with(path, edit) => { root.sftp-open-with(term.id, path, edit); }
                         sftp-sort-request(key) => { root.sftp-sort-request(term.id, key); }
                         sftp-clear-sort() => { root.sftp-clear-sort(term.id); }
                         tunnel-add(name, kind, bind, bind-port, host, host-port, save, auto-start) => {
@@ -2520,6 +3080,7 @@ export component AppWindow inherits Window {
                         sftp-local-refresh() => { root.sftp-local-refresh(term.id); }
                         sftp-local-open(path) => { root.sftp-local-open(term.id, path); }
                         sftp-local-toggle-select(i) => { root.sftp-local-toggle-select(term.id, i); }
+                        sftp-local-check-all(on) => { root.sftp-local-check-all(term.id, on); }
                         sftp-local-select-range(a, b) => { root.sftp-local-select-range(term.id, a, b); }
                         sftp-local-copy-path(path) => { root.sftp-local-copy-path(path); }
                         sftp-local-upload(path) => { root.sftp-local-upload(term.id, path); }
@@ -2551,6 +3112,7 @@ export component AppWindow inherits Window {
                         terminal-wheel(d, c, r) => { root.terminal-wheel(term.id, d, c, r); }
                         terminal-scroll-to(o) => { root.terminal-scroll-to(term.id, o); }
                         terminal-mouse(kind, btn, r, c) => { root.terminal-mouse(term.id, kind, btn, r, c); }
+                        terminal-focus(f) => { root.terminal-focus(term.id, f); }
                         select-start(r, c, ctrl, shift) => { root.term-select-start(term.id, r, c, ctrl, shift); }
                         select-update(r, c) => { root.term-select-update(term.id, r, c); }
                         select-end() => { root.term-select-end(term.id); }
@@ -2592,6 +3154,28 @@ export component AppWindow inherits Window {
                         editor-replace-all(query, replacement) => {
                             root.editor-doc-replace-all(doc.id, query, replacement);
                         }
+                    }
+
+                    // RDP tabs (#558): the session card for a remote desktop tab.
+                    // The desktop is painted by the system client in its own
+                    // window — this is the tab, so the session stays reachable
+                    // from the strip instead of getting lost in the taskbar.
+                    for rdp in root.rdp-tabs : RdpView {
+                        visible: rdp.id == pane.active-id;
+                        width: rdp.id == pane.active-id ? parent.width : 0px;
+                        height: rdp.id == pane.active-id ? parent.height : 0px;
+                        info: rdp;
+                        reconnect => { root.rdp-reconnect(rdp.id); }
+                        disconnect => { root.rdp-disconnect(rdp.id); }
+                        pointer-moved(x, y, buttons) => { root.rdp-pointer-moved(rdp.id, x, y, buttons); }
+                        pointer-pressed(x, y, buttons) => { root.rdp-pointer-pressed(rdp.id, x, y, buttons); }
+                        pointer-released(x, y, buttons) => { root.rdp-pointer-released(rdp.id, x, y, buttons); }
+                        pointer-cancelled => { root.rdp-pointer-cancelled(rdp.id); }
+                        wheel(x, y, dx, dy) => { root.rdp-wheel(rdp.id, x, y, dx, dy); }
+                        zoom(x, y, notches) => { root.rdp-zoom(rdp.id, x, y, notches); }
+                        resize(w, h) => { root.rdp-resize(rdp.id, w, h); }
+                        key-text(text, down, modifiers) => { root.rdp-key-text(rdp.id, text, down, modifiers); }
+                        key-special(id, down) => { root.rdp-key-special(rdp.id, id, down); }
                     }
 
                     // Windows may show the terminal model being reconstructed when
@@ -2646,6 +3230,29 @@ export component AppWindow inherits Window {
                     border-width: 2px;
                     border-color: Theme.accent;
                     border-radius: Theme.radius-sm;
+                }
+                }
+                // The card's hairline, drawn over the panes so a terminal's own
+                // background cannot cover it. Flat mode omits it: the docked
+                // panels draw their own 1px divider on the facing edge, which
+                // keeps multi-edge corners from doubling the line.
+                if !root.hide-panels && !Theme.flat-panels : Rectangle {
+                    border-radius: Theme.card-radius;
+                    border-width: 1px;
+                    border-color: Theme.skin-styled
+                        ? Theme.skin-card-border : Theme.border-subtle;
+                    // Styled skins get a 1px light along the top edge: the card
+                    // then reads as a pane of glass instead of a flat block.
+                    // Faded at both ends so it never turns into a hard line.
+                    if Theme.skin-styled : Rectangle {
+                        x: Theme.card-radius;
+                        y: 0;
+                        width: parent.width - Theme.card-radius * 2;
+                        height: 1px;
+                        background: @linear-gradient(90deg,
+                            transparent 0%, Theme.skin-edge 18%,
+                            Theme.skin-edge 82%, transparent 100%);
+                    }
                 }
                 }
             }
@@ -2749,7 +3356,10 @@ export component AppWindow inherits Window {
                 width: gp.w;
                 height: gp.h;
                 clip: true;
-                background: Theme.bg-panel;
+                // No fill of its own: each panel draws a card inset 10px inside
+                // this rect, so the gaps around it show the window like the
+                // gaps around the central card (#560).
+                background: transparent;
 
                 if gp.kind == "sidebar" : Sidebar {
                     width: parent.width;
@@ -2765,6 +3375,7 @@ export component AppWindow inherits Window {
                     swap-percent: root.swap-percent;
                     mem-detail: root.mem-detail;
                     swap-detail: root.swap-detail;
+                    gpu-available: root.gpu-available; gpu-percent: root.gpu-percent; gpu-detail: root.gpu-detail; gpu-percent-na: root.gpu-percent-na;
                     net-top-up: root.net-top-up;
                     net-top-down: root.net-top-down;
                     net-top-history: root.net-top-history;
@@ -2774,6 +3385,10 @@ export component AppWindow inherits Window {
                     net-ifaces: root.net-ifaces;
                     net-selected: root.net-selected;
                     net-show-selector: root.net-show-selector;
+                    net-top-label: root.net-top-label;
+                    remote-session: root.remote-session;
+                    session-resolution: root.session-resolution;
+                    session-fps: root.session-fps;
                     disks: root.disks;
                     system-info-available: root.system-info-available;
                     proc-available: root.proc-available;
@@ -2835,27 +3450,45 @@ export component AppWindow inherits Window {
                     edit-session(id) => { root.edit-session(id); }
                     duplicate-session(id) => { root.duplicate-session(id); }
                     move-session(id, group) => { root.move-session(id, group); }
+                    set-session-color(id, c) => { root.set-session-color(id, c); }
+                    set-group-color(g, c) => { root.set-group-color(g, c); }
                     reorder-session(id, dir) => { return root.reorder-session(id, dir); }
                     reorder-end => { root.reorder-session-end(); }
                     toggle-group(group) => { root.toggle-group(group); }
                     new-group => {
                         root.group-dialog-orig = "";
+                        root.group-dialog-parent = "";
                         root.group-dialog-name = "";
                         root.group-dialog-error = "";
                         root.group-dialog-open = true;
                     }
-                    edit-group(name) => {
-                        root.group-dialog-orig = name;
-                        root.group-dialog-name = name;
+                    new-subgroup(parent) => {
+                        root.group-dialog-orig = "";
+                        root.group-dialog-parent = parent;
+                        root.group-dialog-name = "";
                         root.group-dialog-error = "";
                         root.group-dialog-open = true;
                     }
+                    // Rename edits the folder's own name; it stays where it is (#590).
+                    edit-group(path, own-name) => {
+                        root.group-dialog-orig = path;
+                        root.group-dialog-parent = "";
+                        root.group-dialog-name = own-name;
+                        root.group-dialog-error = "";
+                        root.group-dialog-open = true;
+                    }
+                    move-group(g, dir) => { root.move-group(g, dir); }
                     delete-group(name) => { root.delete-group(name); }
                     remove-session(id) => { root.remove-session(id); }
                 }
                 if gp.kind == "quick" : QuickDockPanel {
-                    width: parent.width;
-                    height: parent.height;
+                    // Inset card, like the resource and session panels (#560);
+                    // flat mode removes the gap and the rounding.
+                    x: Theme.card-gap;
+                    y: Theme.card-gap;
+                    width: parent.width - Theme.card-gap * 2;
+                    height: parent.height - Theme.card-gap * 2;
+                    border-radius: Theme.card-radius;
                     commands: root.quick-commands;
                     dock-edge: gp.edge;
                     activate(command, send-enter) => {
@@ -2886,6 +3519,18 @@ export component AppWindow inherits Window {
                         root.panel-dragging = false;
                     }
                 }
+                // Flat layout: one 1px line on the panel's central-facing edge.
+                // It replaces the rounded card's gap and, because panels on a
+                // later edge are drawn on top, also separates perpendicular
+                // neighbours (e.g. a top panel's full-width bottom line splits
+                // it from the left panel underneath its corner).
+                if Theme.flat-panels : Rectangle {
+                    x: gp.edge == "left" ? parent.width - 1px : 0px;
+                    y: gp.edge == "top" ? parent.height - 1px : 0px;
+                    width: gp.edge == "left" || gp.edge == "right" ? 1px : parent.width;
+                    height: gp.edge == "left" || gp.edge == "right" ? parent.height : 1px;
+                    background: Theme.border-subtle;
+                }
                 // Drag the panel's in-edge (central-facing) edge to resize its
                 // extent along the dock normal (width on left/right, height on
                 // top/bottom) — the stacked renderer's replacement for the old
@@ -2897,7 +3542,8 @@ export component AppWindow inherits Window {
                     // half of the grab area and leave a 2px target.
                     x: parent.width - 4px; y: 0px;
                     width: 4px; height: parent.height;
-                    background: rr-l.has-hover ? Theme.accent : Theme.border-subtle;
+                    // Invisible until hovered: the 10px gap is the separation (#560).
+                    background: rr-l.has-hover || rr-l.pressed ? Theme.accent : transparent;
                     rr-l := TouchArea {
                         mouse-cursor: ew-resize;
                         moved => {
@@ -2912,7 +3558,8 @@ export component AppWindow inherits Window {
                 if gp.edge == "right" : Rectangle {
                     x: 0px; y: 0px;
                     width: 4px; height: parent.height;
-                    background: rr-r.has-hover ? Theme.accent : Theme.border-subtle;
+                    // Invisible until hovered: the 10px gap is the separation (#560).
+                    background: rr-r.has-hover || rr-r.pressed ? Theme.accent : transparent;
                     rr-r := TouchArea {
                         mouse-cursor: ew-resize;
                         moved => {
@@ -2929,7 +3576,8 @@ export component AppWindow inherits Window {
                     // Same reasoning as the left edge: keep the whole 4px inside.
                     x: 0px; y: parent.height - 4px;
                     width: parent.width; height: 4px;
-                    background: rr-t.has-hover ? Theme.accent : Theme.border-subtle;
+                    // Invisible until hovered: the 10px gap is the separation (#560).
+                    background: rr-t.has-hover || rr-t.pressed ? Theme.accent : transparent;
                     rr-t := TouchArea {
                         mouse-cursor: ns-resize;
                         moved => {
@@ -2944,7 +3592,8 @@ export component AppWindow inherits Window {
                 if gp.edge == "bottom" : Rectangle {
                     x: 0px; y: 0px;
                     width: parent.width; height: 4px;
-                    background: rr-b.has-hover ? Theme.accent : Theme.border-subtle;
+                    // Invisible until hovered: the 10px gap is the separation (#560).
+                    background: rr-b.has-hover || rr-b.pressed ? Theme.accent : transparent;
                     rr-b := TouchArea {
                         mouse-cursor: ns-resize;
                         moved => {
@@ -2965,8 +3614,22 @@ export component AppWindow inherits Window {
                 y: dd.y;
                 width: dd.w;
                 height: dd.h;
-                background: dd-ta.pressed ? Theme.accent : Theme.border-strong;
+                // Flat mode: the 4px grab band is filled with the card surface
+                // and carries a single 1px line down its middle, so two flush
+                // panels read as one surface split by a divider. Hover / drag
+                // feedback still tints the band like the card layout.
+                background: dd-ta.pressed
+                    ? Theme.accent
+                    : (dd-ta.has-hover ? Theme.border-strong
+                        : (Theme.flat-panels ? Theme.card-bg : transparent));
                 animate background { duration: 100ms; }
+                if Theme.flat-panels : Rectangle {
+                    x: dd.vertical ? 0px : parent.width / 2;
+                    y: dd.vertical ? parent.height / 2 : 0px;
+                    width: dd.vertical ? parent.width : 1px;
+                    height: dd.vertical ? 1px : parent.height;
+                    background: Theme.border-subtle;
+                }
                 dd-ta := TouchArea {
                     mouse-cursor: dd.vertical ? ns-resize : ew-resize;
                     moved => {
@@ -3027,6 +3690,14 @@ export component AppWindow inherits Window {
                     border-color: Theme.accent;
                 }
             }
+
+            // Flat layout: one hairline between the window chrome above and
+            // whatever starts the dock area (a top panel, or the tab strip).
+            if Theme.flat-panels : Rectangle {
+                x: 0px; y: 0px;
+                width: parent.width; height: 1px;
+                background: Theme.border-subtle;
+            }
         }
         }
     }
@@ -3062,7 +3733,9 @@ export component AppWindow inherits Window {
         x: root.width - 94px - root.toolbar-x-off; y: root.toolbar-y;
         visible: !root.term-fullscreen;
         icon: Theme.dark ? "\u{E518}" : "\u{E51C}";
-        icon-color: Theme.dark ? #f5c542 : #5856d6;
+        // Neutral like its neighbours (#579): the amber sun / indigo moon were
+        // the only decorative colours in the row, so the cluster read as a mix
+        // of unrelated icons. Sun vs moon already says which theme is active.
         tooltip: root.lang-en ? "Toggle theme" : "切换主题";
         clicked => { root.toggle-theme(); }
     }
@@ -3070,7 +3743,6 @@ export component AppWindow inherits Window {
         x: root.width - 124px - root.toolbar-x-off; y: root.toolbar-y;
         visible: !root.term-fullscreen;
         icon: "\u{E627}";
-        icon-color: root.sync-input ? Theme.accent : Theme.text-secondary;
         active: root.sync-input;
         tooltip: root.lang-en
             ? (root.sync-input ? "Sync input: ON" : "Sync input")
@@ -3081,7 +3753,10 @@ export component AppWindow inherits Window {
         x: root.width - 154px - root.toolbar-x-off; y: root.toolbar-y;
         visible: !root.term-fullscreen;
         icon: "\u{E86F}";   // Material "code" — command bar
-        active: !root.cmd-bar-hidden;
+        // No permanent `active`: the command bar is shown by default, so an
+        // always-on highlight looked like a stuck pressed state in the idle
+        // toolbar (#579). Dim the glyph while the bar is hidden instead.
+        icon-color: root.cmd-bar-hidden ? Theme.text-muted : Theme.text-secondary;
         tooltip: root.lang-en
             ? (root.cmd-bar-hidden ? "Show command bar" : "Hide command bar")
             : (root.cmd-bar-hidden ? "显示命令栏" : "隐藏命令栏");
@@ -3091,7 +3766,6 @@ export component AppWindow inherits Window {
         x: root.width - 184px - root.toolbar-x-off; y: root.toolbar-y;
         visible: !root.term-fullscreen;
         icon: "\u{F10D}";   // Material "push_pin" — always on top (#450)
-        icon-color: root.pinned ? Theme.accent : Theme.text-secondary;
         active: root.pinned;
         tooltip: root.lang-en
             ? (root.pinned ? "Unpin window (stop keeping on top)" : "Pin window (keep on top)")
@@ -3315,10 +3989,12 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                Flickable {
+                // ScrollView (not a bare Flickable) so the transfer history
+                // gets a visible scrollbar once the rows exceed the popup
+                // height — matches every other scrolling list in the app.
+                ScrollView {
                     vertical-stretch: 1;
-                    content-width: self.width;
-                    content-height: max(self.height, xfer-col.preferred-height);
+                    content-width: self.visible-width;
                     xfer-col := VerticalLayout {
                         alignment: start;
                         spacing: 4px;
@@ -3341,7 +4017,7 @@ export component AppWindow inherits Window {
                                     spacing: 4px;
                                     Text {
                                         text: t.is-upload ? "\u{E5D8}" : "\u{E5DB}"; // up / down arrow
-                                        color: t.is-upload ? #639922 : #7c3aed;  // upload=green, download=accent purple
+                                        color: t.is-upload ? Theme.success : Theme.accent;  // upload=green, download=accent
                                         font-family: "Material Icons";
                                         font-size: Theme.fs-md;
                                         vertical-alignment: center;
@@ -3710,7 +4386,7 @@ export component AppWindow inherits Window {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             width: 340px;
-            height: 208px;
+            height: root.group-dialog-parent != "" ? 232px : 208px;
             background: Theme.popup-bg;
             border-radius: Theme.radius-md;
             border-width: 1px;
@@ -3723,12 +4399,21 @@ export component AppWindow inherits Window {
                 padding: 18px;
                 spacing: 12px;
                 Text {
-                    text: root.group-dialog-orig == ""
-                        ? (root.lang-en ? "New group" : "新建分组")
-                        : (root.lang-en ? "Edit group" : "编辑分组");
+                    text: root.group-dialog-orig != ""
+                        ? (root.lang-en ? "Edit group" : "编辑分组")
+                        : root.group-dialog-parent != ""
+                        ? (root.lang-en ? "New subgroup" : "新建子分组")
+                        : (root.lang-en ? "New group" : "新建分组");
                     color: Theme.text-primary;
                     font-size: Theme.fs-lg;
                     font-weight: 700;
+                }
+                // Where a new subgroup will live (#590).
+                if root.group-dialog-parent != "" : Text {
+                    text: (root.lang-en ? "Inside: " : "位于：") + root.group-dialog-parent;
+                    color: Theme.text-muted;
+                    font-size: Theme.fs-sm;
+                    overflow: elide;
                 }
                 Text {
                     text: @tr("Group name");
@@ -3745,6 +4430,7 @@ export component AppWindow inherits Window {
                         if (root.group-dialog-name != "") {
                             root.group-dialog-error = root.submit-group(
                                 root.group-dialog-orig,
+                                root.group-dialog-parent,
                                 root.group-dialog-name,
                             );
                             if (root.group-dialog-error == "") {
@@ -3774,6 +4460,7 @@ export component AppWindow inherits Window {
                         clicked => {
                             root.group-dialog-error = root.submit-group(
                                 root.group-dialog-orig,
+                                root.group-dialog-parent,
                                 root.group-dialog-name,
                             );
                             if (root.group-dialog-error == "") {
@@ -4038,7 +4725,7 @@ export component AppWindow inherits Window {
                                     x: gmx; y: gmy; width: 150px;
                                     height: (q.orig-index == -1 ? 3 : 2) * 30px + 9px;
                                     Rectangle {
-                                        background: Theme.popup-bg; border-radius: Theme.radius-sm;
+                                        background: Theme.menu-bg; border-radius: Theme.radius-sm;
                                         border-width: 1px; border-color: Theme.border-strong;
                                         drop-shadow-blur: 10px; drop-shadow-color: #00000050;
                                         VerticalLayout {
@@ -4054,11 +4741,11 @@ export component AppWindow inherits Window {
                                             }
                                             if q.orig-index == -1 : Rectangle {
                                                 height: 30px; border-radius: Theme.radius-sm;
-                                                background: qdg-ta.has-hover ? #cc333320 : transparent;
+                                                background: qdg-ta.has-hover ? Theme.danger.with-alpha(0.16) : transparent;
                                                 qdg-ta := TouchArea { mouse-cursor: pointer; clicked => { root.delete-quick-group(q.group); } }
                                                 HorizontalLayout { padding-left: 10px; spacing: 8px;
-                                                    Text { text: "\u{E872}"; font-family: "Material Icons"; color: #cc3333; font-size: Theme.fs-sm; vertical-alignment: center; }
-                                                    Text { text: root.lang-en ? "Delete group" : "删除分组"; color: #cc3333; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } }
+                                                    Text { text: "\u{E872}"; font-family: "Material Icons"; color: Theme.danger; font-size: Theme.fs-sm; vertical-alignment: center; }
+                                                    Text { text: root.lang-en ? "Delete group" : "删除分组"; color: Theme.danger; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } }
                                             }
                                             Rectangle {
                                                 height: 30px; border-radius: Theme.radius-sm;
@@ -4160,7 +4847,7 @@ export component AppWindow inherits Window {
                                     x: ctx-x; y: ctx-y; width: 160px;
                                     height: qctx-vl.preferred-height;
                                     Rectangle {
-                                        background: Theme.popup-bg; border-radius: Theme.radius-sm;
+                                        background: Theme.menu-bg; border-radius: Theme.radius-sm;
                                         border-width: 1px; border-color: Theme.border-strong;
                                         drop-shadow-blur: 10px; drop-shadow-color: #00000050;
                                         qctx-vl := VerticalLayout {
@@ -4178,11 +4865,11 @@ export component AppWindow inherits Window {
                                                     Text { text: "\u{E14D}"; font-family: "Material Icons"; color: Theme.text-secondary; font-size: Theme.fs-sm; vertical-alignment: center; }
                                                     Text { text: @tr("Duplicate"); color: Theme.text-primary; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } } }
                                             Rectangle { height: 28px; border-radius: Theme.radius-sm;
-                                                background: qx-ta.has-hover ? #cc333320 : transparent;
+                                                background: qx-ta.has-hover ? Theme.danger.with-alpha(0.16) : transparent;
                                                 qx-ta := TouchArea { mouse-cursor: pointer; clicked => { root.delete-quick-command(q.orig-index); } }
                                                 HorizontalLayout { padding-left: 10px; spacing: 8px;
-                                                    Text { text: "\u{E872}"; font-family: "Material Icons"; color: #cc3333; font-size: Theme.fs-sm; vertical-alignment: center; }
-                                                    Text { text: @tr("Delete"); color: #cc3333; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } } }
+                                                    Text { text: "\u{E872}"; font-family: "Material Icons"; color: Theme.danger; font-size: Theme.fs-sm; vertical-alignment: center; }
+                                                    Text { text: @tr("Delete"); color: Theme.danger; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } } }
                                             Rectangle { height: 1px; background: Theme.border-subtle; }
                                             HorizontalLayout { padding-left: 10px; padding-top: 2px; spacing: 6px;
                                                 Text { text: "\u{E2C7}"; font-family: "Material Icons"; color: Theme.text-muted; font-size: Theme.fs-xs; vertical-alignment: center; }
@@ -4331,6 +5018,92 @@ export component AppWindow inherits Window {
                             root.submit-quick-group(root.qcg-orig, root.qcg-name);
                             root.qcg-open = false;
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Command parameters (#251): fill `#{name}` placeholders ------------
+    if root.param-prompt-open : ModalLayer {
+        is-open: true;
+        is-mac: root.is-mac;
+        covered: root.active-modal != ModalKind.command-params;
+        cancel-requested => { root.cancel-command-params(); }
+        width: parent.width;
+        height: parent.height;
+        background: #00000080;
+        dismiss-on-backdrop: true;
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 420px;
+            height: 360px;
+            background: Theme.popup-bg;
+            border-radius: Theme.radius-md;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #000000a0;
+            TouchArea {}   // swallow inside clicks
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+                Text {
+                    text: @tr("Command parameters");
+                    color: Theme.text-primary;
+                    font-size: Theme.fs-lg;
+                    font-weight: 700;
+                }
+                Text {
+                    text: @tr("Fill the fields the command asks for; a blank field stays as written.");
+                    color: Theme.text-muted;
+                    font-size: Theme.fs-xs;
+                    wrap: word-wrap;
+                }
+                ScrollView {
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    content-height: max(self.visible-height, param-col.preferred-height);
+                    param-col := VerticalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        for name[i] in root.param-names : VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: name;
+                                color: Theme.text-secondary;
+                                font-size: Theme.fs-sm;
+                            }
+                            LineEdit {
+                                text: i < root.param-values.length ? root.param-values[i] : "";
+                                font-family: Theme.ui-font-family;
+                                placeholder-text: @tr("Value");
+                                edited(v) => {
+                                    if (i < root.param-values.length) {
+                                        root.param-values[i] = v;
+                                    }
+                                }
+                                accepted => {
+                                    root.submit-command-params(root.param-values);
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    Button {
+                        text: root.lang-en ? "Cancel" : "取消";
+                        clicked => { root.cancel-command-params(); }
+                    }
+                    Button {
+                        text: root.lang-en ? "Run" : "运行";
+                        primary: true;
+                        clicked => { root.submit-command-params(root.param-values); }
                     }
                 }
             }
@@ -4880,6 +5653,10 @@ export component AppWindow inherits Window {
         draft-key-path <=> root.dialog-key-path;
         draft-key-inline <=> root.dialog-key-inline;
         draft-key-inline-mode <=> root.dialog-key-inline-mode;
+        credential-choices: root.credential-choices;
+        credential-ids: root.credential-ids;
+        draft-credential-id <=> root.dialog-credential-id;
+        draft-credential-index <=> root.dialog-credential-index;
         draft-proxy-type <=> root.dialog-proxy-type;
         draft-proxy-hostport <=> root.dialog-proxy-hostport;
         draft-group <=> root.dialog-group;
@@ -4893,6 +5670,9 @@ export component AppWindow inherits Window {
         update-jump(row, choice) => { root.update-jump(row, choice); }
         delete-jump(row) => { root.delete-jump(row); }
         move-jump(from, to) => { root.move-jump(from, to); }
+        draft-x11-forwarding-enabled <=> root.dialog-x11-forwarding-enabled;
+        draft-x11-display <=> root.dialog-x11-display;
+        draft-x11-xauthority <=> root.dialog-x11-xauthority;
         draft-kind <=> root.dialog-kind;
         draft-serial-port <=> root.dialog-serial-port;
         session-serial-ports: root.session-serial-ports;
@@ -4902,6 +5682,7 @@ export component AppWindow inherits Window {
         draft-parity <=> root.dialog-parity;
         draft-flow <=> root.dialog-flow;
         draft-rdp-domain <=> root.dialog-rdp-domain;
+        draft-rdp-use-system-client <=> root.dialog-rdp-use-system-client;
         draft-rdp-resolution <=> root.dialog-rdp-resolution;
         draft-rdp-width <=> root.dialog-rdp-width;
         draft-rdp-height <=> root.dialog-rdp-height;
@@ -5104,6 +5885,129 @@ export component AppWindow inherits Window {
                             root.batch-import-confirm(root.batch-import-text);
                             root.batch-import-open = false;
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // Working-folder picker for a detected agent launcher: a click on the
+    // agent row lands here first, offering that agent's recent folders.
+    if root.agent-dir-open : ModalLayer {
+        is-open: true;
+        is-mac: root.is-mac;
+        covered: root.active-modal != ModalKind.agent-dir;
+        confirm-on-enter: true;
+        cancel-requested => { root.agent-dir-cancel(); }
+        confirm-requested => { root.agent-dir-confirm(); }
+        width: parent.width;
+        height: parent.height;
+        background: #000000aa;
+        dismiss-on-backdrop: true;
+        Rectangle {
+            width: 520px;
+            // No history yet: keep the card short instead of showing a tall
+            // empty list.
+            height: root.agent-dir-history.length == 0 ? 300px : 400px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Theme.popup-bg;
+            border-radius: Theme.radius-lg;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000080;
+            TouchArea {}   // swallow clicks inside the card
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 10px;
+                Text {
+                    text: root.lang-en ? "Choose a working folder" : "选择工作目录";
+                    color: Theme.text-primary;
+                    font-size: Theme.fs-xl;
+                    font-weight: 600;
+                }
+                Text {
+                    text: root.lang-en
+                        ? "Where should " + root.agent-dir-agent + " start?"
+                        : "选择 " + root.agent-dir-agent + " 的工作目录";
+                    color: Theme.text-secondary;
+                    font-size: Theme.fs-sm;
+                    wrap: word-wrap;
+                }
+                // Recent folders for this agent, newest first.
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: Theme.radius-sm;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    background: Theme.bg-root;
+                    clip: true;
+                    ScrollView {
+                        width: parent.width;
+                        height: parent.height;
+                        VerticalLayout {
+                            padding: 4px;
+                            spacing: 2px;
+                            if root.agent-dir-history.length == 0 : Text {
+                                text: root.lang-en
+                                    ? "No folders used yet — pick one below."
+                                    : "还没有历史目录，可用下方的「浏览…」选择。";
+                                color: Theme.text-muted;
+                                font-size: Theme.fs-sm;
+                            }
+                            for dir in root.agent-dir-history : Rectangle {
+                                height: 32px;
+                                border-radius: Theme.radius-sm;
+                                background: root.agent-dir-current == dir
+                                    ? Theme.bg-active : transparent;
+                                Text {
+                                    x: 8px;
+                                    width: parent.width - 16px;
+                                    text: dir;
+                                    color: Theme.text-primary;
+                                    font-family: Theme.font-mono;
+                                    font-size: Theme.fs-sm;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.agent-dir-current = dir; }
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    GhostButton {
+                        text: root.lang-en ? "Browse…" : "浏览…";
+                        clicked => { root.agent-dir-browse(); }
+                    }
+                    Text {
+                        text: root.agent-dir-current == ""
+                            ? (root.lang-en ? "Home folder" : "用户主目录")
+                            : root.agent-dir-current;
+                        color: Theme.text-muted;
+                        font-family: Theme.font-mono;
+                        font-size: Theme.fs-sm;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    GhostButton {
+                        text: @tr("Cancel");
+                        clicked => { root.agent-dir-cancel(); }
+                    }
+                    PrimaryButton {
+                        text: root.lang-en ? "Start here" : "在此启动";
+                        clicked => { root.agent-dir-confirm(); }
                     }
                 }
             }
@@ -5366,6 +6270,8 @@ export component AppWindow inherits Window {
                     vertical-stretch: 1;
                     lang-en: root.lang-en;
                     is-windows: root.is-windows;
+                    theme-pref: root.theme-pref;
+                    set-theme-pref(v) => { root.set-theme-pref(v); }
                     renderer-mode <=> root.renderer-mode;
                     term-fonts: root.term-fonts;
                     term-font-family: root.term-font-family;
@@ -5383,7 +6289,12 @@ export component AppWindow inherits Window {
                     ui-scale: root.ui-scale;
                     sftp-follow-cd <=> root.sftp-follow-cd;
                     editor-embedded <=> root.editor-embedded;
+                    external-editor <=> root.external-editor;
+                    external-editor-args <=> root.external-editor-args;
+                    is-mac: root.is-mac;
                     collapse-sidebar-default <=> root.collapse-sidebar-default;
+                    auto-collapse-home <=> root.auto-collapse-home;
+                    set-auto-collapse-home(v) => { root.set-auto-collapse-home(v); }
                     collapse-sftp-default <=> root.collapse-sftp-default;
                     sync-upload-enabled <=> root.sync-upload-enabled;
                     webdav-enabled <=> root.webdav-enabled;
@@ -5393,13 +6304,32 @@ export component AppWindow inherits Window {
                     webdav-remote-path <=> root.webdav-remote-path;
                     webdav-accept-invalid-certs <=> root.webdav-accept-invalid-certs;
                     webdav-status <=> root.webdav-status;
+                    backup-connections <=> root.backup-connections;
+                    backup-credentials <=> root.backup-credentials;
+                    backup-quick <=> root.backup-quick;
+                    backup-prefs <=> root.backup-prefs;
+                    backup-secrets <=> root.backup-secrets;
+                    backup-passphrase <=> root.backup-passphrase;
+                    backup-passphrase2 <=> root.backup-passphrase2;
+                    backup-inventory <=> root.backup-inventory;
+                    backup-status <=> root.backup-status;
+                    backup-busy <=> root.backup-busy;
+                    restore-loaded <=> root.restore-loaded;
+                    restore-locked <=> root.restore-locked;
+                    restore-passphrase <=> root.restore-passphrase;
+                    restore-preview <=> root.restore-preview;
+                    restore-conflicts <=> root.restore-conflicts;
+                    restore-overwrite <=> root.restore-overwrite;
                     download-always-ask <=> root.download-always-ask;
+                    download-resume <=> root.download-resume;
                     session-log-enabled <=> root.session-log-enabled;
                     session-log-dir: root.session-log-dir;
                     session-log-dir-custom: root.session-log-dir-custom;
                     paste-confirm-enabled <=> root.paste-confirm-enabled;
                     right-click-copy <=> root.right-click-copy;
+                    osc52-clipboard <=> root.osc52-clipboard;
                     extra-paste-shortcuts-enabled <=> root.extra-paste-shortcuts-enabled;
+                    prompt-hint-enabled <=> root.prompt-hint-enabled;
                     ssh-keepalive-enabled <=> root.ssh-keepalive-enabled;
                     ssh-keepalive-interval <=> root.ssh-keepalive-interval;
                     ssh-keepalive-max <=> root.ssh-keepalive-max;
@@ -5432,24 +6362,46 @@ export component AppWindow inherits Window {
                     mcp-use-saved-credentials <=> root.mcp-use-saved-credentials;
                     mcp-allow-commands <=> root.mcp-allow-commands;
                     mcp-allow-file-transfers <=> root.mcp-allow-file-transfers;
+                    mcp-allow-sudo <=> root.mcp-allow-sudo;
+                    mcp-audit-enabled <=> root.mcp-audit-enabled;
                     mcp-config-json: root.mcp-config-json;
                     copy-text(t) => { root.copy-text(t); }
                     wallpaper-overlay <=> root.wallpaper-overlay;
+                    flat-panels: root.flat-panels;
+                    set-flat-panels(v) => { root.set-flat-panels(v); }
+                    opaque-popups <=> root.opaque-popups;
+                    set-opaque-popups(v) => { root.opaque-popups = v; root.persist-opaque-popups(v); }
                     current-wallpaper: root.current-wallpaper;
                     custom-wallpaper-name: root.custom-wallpaper-name;
                     wsl-profiles: root.wsl-profiles;
                     wsl-new-directory <=> root.wsl-new-directory;
                     start-page: root.interface-start-page;
                     custom-agents: root.custom-agents;
+                    agent-directory: root.agent-directory;
+                    agent-folder-records: root.agent-folder-records;
                     agent-new-name <=> root.agent-new-name;
                     agent-new-command <=> root.agent-new-command;
                     agent-new-directory <=> root.agent-new-directory;
                     custom-shells: root.custom-shells;
-                    detected-shells: root.detected-shells;
+                    builtin-shells: root.builtin-shells;
+                    builtin-agents: root.builtin-agents;
+                    shell-edit-id <=> root.shell-edit-id;
+                    shell-edit-builtin <=> root.shell-edit-builtin;
+                    agent-edit-id <=> root.agent-edit-id;
+                    agent-edit-builtin <=> root.agent-edit-builtin;
+                    launchers-scanning: root.launchers-scanning;
                     shell-new-name <=> root.shell-new-name;
                     shell-new-program <=> root.shell-new-program;
                     shell-new-args <=> root.shell-new-args;
                     shell-new-directory <=> root.shell-new-directory;
+                    credentials: root.credentials;
+                    cred-edit-id <=> root.cred-edit-id;
+                    cred-new-name <=> root.cred-new-name;
+                    cred-new-user <=> root.cred-new-user;
+                    cred-new-auth <=> root.cred-new-auth;
+                    cred-new-password <=> root.cred-new-password;
+                    cred-new-key-path <=> root.cred-new-key-path;
+                    cred-status <=> root.cred-status;
                     set-wallpaper(v) => { root.set-wallpaper(v); }
                     pick-wallpaper-file() => { root.pick-wallpaper-file(); }
                     color-themes: root.color-themes;
@@ -5459,6 +6411,9 @@ export component AppWindow inherits Window {
                     set-color-theme(id) => { root.set-color-theme(id); }
                     set-color-theme-custom(hex) => { root.set-color-theme-custom(hex) }
                     set-immersive-colors(v) => { root.set-immersive-colors(v); }
+                    search-settings(q, en) => { root.search-settings(q, en) }
+                    wallpaper-frost: root.wallpaper-frost;
+                    set-wallpaper-frost(v) => { root.set-wallpaper-frost(v); }
                     term-schemes: root.term-schemes;
                     term-scheme-preview: root.term-scheme-preview;
                     term-scheme-slot-dark: root.term-scheme-slot-dark;
@@ -5497,6 +6452,8 @@ export component AppWindow inherits Window {
                     set-renderer-mode(v) => { root.set-renderer-mode(v); }
                     set-sftp-follow-cd(v) => { root.set-sftp-follow-cd(v); }
                     set-editor-embedded(v) => { root.set-editor-embedded(v); }
+                    set-external-editor(program, args) => { root.set-external-editor(program, args); }
+                    pick-external-editor => { root.pick-external-editor(); }
                     set-collapse-sidebar-default(v) => { root.set-collapse-sidebar-default(v); }
                     set-collapse-sftp-default(v) => { root.set-collapse-sftp-default(v); }
                     set-sync-upload-enabled(v) => { root.set-sync-upload-enabled(v); }
@@ -5505,14 +6462,25 @@ export component AppWindow inherits Window {
                     }
                     webdav-upload => { root.webdav-upload(); }
                     webdav-download => { root.webdav-download(); }
+                    backup-page-opened => { root.backup-page-opened(); }
+                    backup-export-file => { root.backup-export-file(); }
+                    backup-export-webdav => { root.backup-export-webdav(); }
+                    restore-open-file => { root.restore-open-file(); }
+                    restore-from-webdav => { root.restore-from-webdav(); }
+                    restore-unlock => { root.restore-unlock(); }
+                    restore-apply(overwrite) => { root.restore-apply(overwrite); }
+                    restore-cancel => { root.restore-cancel(); }
                     set-download-always-ask(v) => { root.set-download-always-ask(v); }
+                    set-download-resume(v) => { root.set-download-resume(v); }
                     set-session-log-enabled(v) => { root.set-session-log-enabled(v); }
                     pick-session-log-dir => { root.pick-session-log-dir(); }
                     reset-session-log-dir => { root.reset-session-log-dir(); }
                     open-session-log-dir => { root.open-session-log-dir(); }
                     set-paste-confirm-enabled(v) => { root.set-paste-confirm-enabled(v); }
                     set-right-click-copy(v) => { root.set-right-click-copy(v); }
+                    set-osc52-clipboard(v) => { root.set-osc52-clipboard(v); }
                     set-extra-paste-shortcuts-enabled(v) => { root.set-extra-paste-shortcuts-enabled(v); }
+                    set-prompt-hint-enabled(v) => { root.set-prompt-hint-enabled(v); }
                     set-ssh-keepalive(on, interval, max) => { root.set-ssh-keepalive(on, interval, max); }
                     set-zen-mode(v) => { root.set-zen-mode(v); }
                     set-welcome-as-sidebar(v) => { root.set-welcome-as-sidebar(v); }
@@ -5525,8 +6493,8 @@ export component AppWindow inherits Window {
                         root.set-quick-commands-as-sidebar(v);
                     }
                     set-update-check-enabled(v) => { root.set-update-check-enabled(v); }
-                    set-mcp-permissions(enabled, credentials, commands, files) => {
-                        root.set-mcp-permissions(enabled, credentials, commands, files);
+                    set-mcp-permissions(enabled, credentials, commands, files, sudo, audit) => {
+                        root.set-mcp-permissions(enabled, credentials, commands, files, sudo, audit);
                     }
                     add-wsl-profile(name, distribution, directory) => { root.add-wsl-profile(name, distribution, directory); }
                     remove-wsl-profile(id) => { root.remove-wsl-profile(id); }
@@ -5534,10 +6502,26 @@ export component AppWindow inherits Window {
                     add-custom-agent(name, command, directory) => { root.add-custom-agent(name, command, directory); }
                     remove-custom-agent(id) => { root.remove-custom-agent(id); }
                     pick-agent-directory => { root.pick-agent-directory(); }
+                    pick-agent-default-directory => { root.pick-agent-default-directory(); }
+                    clear-agent-default-directory => { root.clear-agent-default-directory(); }
+                    remove-agent-folder-record(id, dir) => { root.remove-agent-folder-record(id, dir); }
+                    clear-agent-folder-records(id) => { root.clear-agent-folder-records(id); }
                     add-custom-shell(name, program, args, directory) => { root.add-custom-shell(name, program, args, directory); }
                     remove-custom-shell(id) => { root.remove-custom-shell(id); }
+                    edit-launcher(id) => { root.edit-launcher(id); }
+                    update-shell(id, name, program, args, directory) => { root.update-shell(id, name, program, args, directory); }
+                    update-agent(id, name, command, directory) => { root.update-agent(id, name, command, directory); }
+                    set-launcher-hidden(id, hidden) => { root.set-launcher-hidden(id, hidden); }
+                    reset-launchers(kind) => { root.reset-launchers(kind); }
                     pick-shell-program => { root.pick-shell-program(); }
                     pick-shell-directory => { root.pick-shell-directory(); }
+                    save-credential(id, name, user, auth, password, key-path) => {
+                        root.save-credential(id, name, user, auth, password, key-path);
+                    }
+                    edit-credential(id) => { root.edit-credential(id); }
+                    cancel-credential-edit => { root.cancel-credential-edit(); }
+                    remove-credential(id) => { root.remove-credential(id); }
+                    pick-credential-key => { root.pick-credential-key(); }
                     persist-wallpaper-overlay(v) => { root.persist-wallpaper-overlay(v); }
                 }
             }
@@ -5620,5 +6604,60 @@ export component AppWindow inherits Window {
                     background: Theme.text-muted; }
         Rectangle { x: parent.width - 5px;  y: parent.height - 9px;  width: 2px; height: 2px;
                     background: Theme.text-muted; }
+    }
+
+    // Liquid Chrome's signature sheen. It has to sit on top of every panel,
+    // exactly like the board (.chr .sheen, z-index 4) — painted in the backdrop
+    // layer it was invisible, because the panels are opaque. A plain Rectangle
+    // takes no input, so nothing underneath loses its clicks.
+    if Theme.skin-chrome && !root.term-fullscreen : Rectangle {
+        x: 0; y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: transparent;
+
+        // Liquid motion. The board's sheet is one fixed 104° reflection, but a
+        // material called "liquid" that never moves reads as flat paint, so that
+        // same reflection slides: the gradient is painted on a plate wider than
+        // the window and the plate drifts 480px left↔right over ~16s. Moving the
+        // plate (not a separate band) is what keeps the diagonal shadow itself
+        // moving, which is the effect asked for — a second, vertical streak
+        // read as an unrelated strip of light.
+        //
+        // Cost control: a per-vsync `animate` would repaint the whole window 60
+        // times a second, which is exactly the software renderer redline the
+        // board forbids. The sweep therefore steps at 160ms (~6 fps) and stops
+        // the moment the window loses focus (#499) — and the sheet is only
+        // drawn while this skin is active, never in full-screen terminals.
+        property <float> drift: 0.5;
+        property <int> drift-dir: 1;
+        Rectangle {
+            // The plate overhangs the window by the full drift distance on the
+            // left, so the window is covered at both ends of the sweep.
+            x: -480px + drift * 480px;
+            y: 0;
+            width: parent.width + 480px;
+            height: parent.height;
+            background: Theme.dark
+                ? @linear-gradient(104deg,
+                    #ffffff00 24%, #ffffff10 40%, #00000026 48%, #ffffff0d 56%, #ffffff00 66%)
+                : @linear-gradient(104deg,
+                    #ffffff00 24%, #ffffff8c 41%, #0000000b 48%, #ffffff59 55%, #ffffff00 66%);
+        }
+        Timer {
+            interval: 160ms;
+            running: Theme.window-focused;
+            triggered => {
+                drift += 0.02 * drift-dir;
+                if (drift >= 1.0) {
+                    drift = 1.0;
+                    drift-dir = -1;
+                }
+                if (drift <= 0.0) {
+                    drift = 0.0;
+                    drift-dir = 1;
+                }
+            }
+        }
     }
 }

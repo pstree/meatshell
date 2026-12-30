@@ -105,6 +105,7 @@ pub(super) fn open_window(
     let sys_overview_model: Rc<VecModel<SysInfoRow>> = Rc::new(VecModel::default());
     let sys_cpu_info_model: Rc<VecModel<SysInfoRow>> = Rc::new(VecModel::default());
     let sys_gpu_info_model: Rc<VecModel<SysInfoRow>> = Rc::new(VecModel::default());
+    let sys_gpu_live_model: Rc<VecModel<SysInfoRow>> = Rc::new(VecModel::default());
     let sys_cpu_usage_model: Rc<VecModel<SysInfoRow>> = Rc::new(VecModel::default());
     let sys_memory_model: Rc<VecModel<SysInfoRow>> = Rc::new(VecModel::default());
     let sys_swap_model: Rc<VecModel<SysInfoRow>> = Rc::new(VecModel::default());
@@ -116,6 +117,7 @@ pub(super) fn open_window(
     window.set_sys_overview_rows(ModelRc::from(sys_overview_model.clone()));
     window.set_sys_cpu_info_rows(ModelRc::from(sys_cpu_info_model.clone()));
     window.set_sys_gpu_info_rows(ModelRc::from(sys_gpu_info_model.clone()));
+    window.set_sys_gpu_live_rows(ModelRc::from(sys_gpu_live_model.clone()));
     window.set_sys_cpu_usage_rows(ModelRc::from(sys_cpu_usage_model.clone()));
     window.set_sys_memory_rows(ModelRc::from(sys_memory_model.clone()));
     window.set_sys_swap_rows(ModelRc::from(sys_swap_model.clone()));
@@ -156,6 +158,7 @@ pub(super) fn open_window(
     sys_win.set_overview_rows(ModelRc::from(sys_overview_model.clone()));
     sys_win.set_cpu_info_rows(ModelRc::from(sys_cpu_info_model.clone()));
     sys_win.set_gpu_info_rows(ModelRc::from(sys_gpu_info_model.clone()));
+    sys_win.set_gpu_live_rows(ModelRc::from(sys_gpu_live_model.clone()));
     sys_win.set_cpu_usage_rows(ModelRc::from(sys_cpu_usage_model.clone()));
     sys_win.set_memory_rows(ModelRc::from(sys_memory_model.clone()));
     sys_win.set_swap_rows(ModelRc::from(sys_swap_model.clone()));
@@ -183,17 +186,22 @@ pub(super) fn open_window(
     wire_ui_scale_and_wallpaper(&ctx);
     super::color_theme::wire(&ctx);
     super::terminal_scheme::wire(&ctx);
+    super::settings_search::wire(&window);
 
     let sessions_model: Rc<VecModel<SessionInfo>> = Rc::new(VecModel::default());
     window.set_sessions(ModelRc::from(sessions_model.clone()));
     sync_sessions_to_model(&store.borrow(), &sessions_model);
     window.set_wsl_profiles(wsl_profile_model(&store.borrow()));
     window.set_launch_shells(launch_shell_model(&store.borrow()));
+    super::recents::publish(&window, &store.borrow());
+    super::recents::wire(&window, store.clone());
     super::local_shells::wire_custom_shells(&ctx);
+    super::credentials::wire(&ctx);
     super::agents::wire_agent_launchers(&ctx, &sessions_model);
     listen_for_config_changes(&ctx, &sessions_model);
     wire_wsl_profiles(&ctx, &sessions_model);
     wire_webdav_download(&ctx, &sessions_model);
+    super::backup::wire_backup(&ctx);
 
     let tabs_model: Rc<VecModel<TabInfo>> = Rc::new(VecModel::default());
     tabs_model.push(TabInfo {
@@ -212,6 +220,11 @@ pub(super) fn open_window(
     // Files open as editor tabs (#494); see editor_tabs.rs.
     let editor_docs_model: Rc<VecModel<EditorDoc>> = Rc::new(VecModel::default());
     window.set_editor_docs(ModelRc::from(editor_docs_model.clone()));
+    // RDP tabs (#558): one card per remote desktop session, see rdp_tabs.rs.
+    let rdp_tabs_model: Rc<VecModel<RdpTabState>> = Rc::new(VecModel::default());
+    window.set_rdp_tabs(ModelRc::from(rdp_tabs_model.clone()));
+    let rdp_host: Arc<Mutex<RdpHost>> = Arc::new(Mutex::new(RdpHost::default()));
+    super::rdp_tabs::wire(&window, rdp_host.clone());
 
     // Split-pane layout tree (v0.5). Starts as a single pane owning the welcome
     // tab; tab opens/closes/moves mutate it and re-flatten into the `panes`
@@ -330,15 +343,24 @@ pub(super) fn open_window(
             // Slint reports divider drags in dock-area coordinates, so the
             // axis must be the dock-area extent, not the window's.
             let (w, h) = da2.get();
-            let axis = match edge.as_str() {
-                "left" | "right" => h,
-                _ => w,
-            };
-            let ratio = if axis > 0.0 {
-                (pos / axis).clamp(0.02, 0.98)
-            } else {
-                0.5
-            };
+            let side = matches!(edge.as_str(), "left" | "right");
+            // A stack only divides its own span of the edge (#582): the side
+            // stacks run between the end strips, the top/bottom stacks between
+            // the side stacks. Its panels' rects cover exactly that span.
+            let span = (0..pm2.row_count())
+                .filter_map(|i| pm2.row_data(i))
+                .filter(|p| p.edge.as_str() == edge)
+                .map(|p| {
+                    if side {
+                        (p.y, p.y + p.h)
+                    } else {
+                        (p.x, p.x + p.w)
+                    }
+                })
+                .reduce(|(a0, a1), (b0, b1)| (a0.min(b0), a1.max(b1)))
+                .map(|(start, end)| (start, end - start));
+            let ratio =
+                crate::app::dock_stacks::split_ratio_at(pos, span, if side { h } else { w });
             {
                 let mut lay = ds2.borrow_mut();
                 lay.set_ratio(&edge, index as usize, ratio);
@@ -483,6 +505,9 @@ pub(super) fn open_window(
     // Per-tab connection status + remote resources, the latest local sample,
     // and the local machine's network history (bottom sparkline).
     let tab_statuses: TabStatuses = Arc::new(Mutex::new(HashMap::new()));
+    // RDP tabs feed this store from their own sampler (frame rate, stream
+    // throughput); the panel reads it like any other tab's figures.
+    super::rdp_tabs::attach_statuses(&rdp_host, tab_statuses.clone());
     let local_snap: LocalSnap = Arc::new(Mutex::new(SystemSnapshot::default()));
     let local_net_hist: NetHist = Arc::new(Mutex::new(vec![0.0; NET_HISTORY_LEN]));
 
@@ -494,6 +519,8 @@ pub(super) fn open_window(
     // so closing the window stops them instead of leaking.
     let window_timers: Rc<RefCell<Vec<slint::Timer>>> = Rc::new(RefCell::new(Vec::new()));
     let transfer_speeds = super::transfer_speeds::TransferSpeeds::new(&window);
+    let transfer_row_index: Rc<RefCell<HashMap<String, usize>>> =
+        Rc::new(RefCell::new(HashMap::new()));
 
     // Expose this window's state to the rest of the process so tabs can be
     // dragged out into a new window or merged into another one (#tab-detach).
@@ -515,10 +542,12 @@ pub(super) fn open_window(
             dock_stacks: dock_stacks.clone(),
             tabs_model: tabs_model.clone(),
             terminals_model: terminals_model.clone(),
+            rdp: rdp_host.clone(),
             panes_model: panes_model.clone(),
             splitters_model: splitters_model.clone(),
             timers: window_timers.clone(),
             transfer_speeds: transfer_speeds.clone(),
+            transfer_row_index: transfer_row_index.clone(),
             content_size: content_size.clone(),
             proc_win: proc_win.clone(),
             sys_win: sys_win.clone(),
@@ -638,6 +667,7 @@ pub(super) fn open_window(
         core.tab_routes.clone(),
         tab_titles.clone(),
         editor_win.clone(),
+        rdp_host.clone(),
     );
     super::save_tab_session::wire(
         &window,
@@ -665,8 +695,10 @@ pub(super) fn open_window(
     window.set_transfers(ModelRc::from(transfers_model.clone()));
     {
         let tm = transfers_model.clone();
+        let row_index = transfer_row_index.clone();
         window.on_clear_transfers(move || {
             transfer_speeds.clear();
+            row_index.borrow_mut().clear();
             tm.set_vec(Vec::<TransferInfo>::new());
         });
     }
@@ -711,10 +743,12 @@ pub(super) fn open_window(
         splitters_model.clone(),
         handles.clone(),
         bufs.clone(),
+        tab_statuses.clone(),
         render_gates.clone(),
         sftp_handles.clone(),
         sftp_last_cwd.clone(),
         tab_titles.clone(),
+        rdp_host.clone(),
     );
     wire_sftp_callbacks(
         &window,
@@ -735,30 +769,32 @@ pub(super) fn open_window(
         },
         sftp_handles.clone(),
     );
+    let connect_ctx = Rc::new(ConnectCtx {
+        weak: window.as_weak(),
+        editor: editor_win.as_weak(),
+        window_id,
+        runtime: runtime.clone(),
+        handles: handles.clone(),
+        sftp_handles: sftp_handles.clone(),
+        sftp_last_cwd: sftp_last_cwd.clone(),
+        bufs: bufs.clone(),
+        render_gates: render_gates.clone(),
+        tab_statuses: tab_statuses.clone(),
+        local_snap: local_snap.clone(),
+        local_net_hist: local_net_hist.clone(),
+        last_term_size: last_term_size.clone(),
+        sftp_follow_cd: sftp_follow_cd.clone(),
+        store: store.clone(),
+        tab_routes: core.tab_routes.clone(),
+    });
+    wire_serial_tab_actions(&window, connect_ctx.clone());
     wire_key_input(
         &window,
         handles.clone(),
         bufs.clone(),
         last_term_size.clone(),
         store.clone(),
-        ConnectCtx {
-            weak: window.as_weak(),
-            editor: editor_win.as_weak(),
-            window_id,
-            runtime: runtime.clone(),
-            handles: handles.clone(),
-            sftp_handles: sftp_handles.clone(),
-            sftp_last_cwd: sftp_last_cwd.clone(),
-            bufs: bufs.clone(),
-            render_gates: render_gates.clone(),
-            tab_statuses: tab_statuses.clone(),
-            local_snap: local_snap.clone(),
-            local_net_hist: local_net_hist.clone(),
-            last_term_size: last_term_size.clone(),
-            sftp_follow_cd: sftp_follow_cd.clone(),
-            store: store.clone(),
-            tab_routes: core.tab_routes.clone(),
-        },
+        connect_ctx,
     );
 
     // --- Window activity, for idle-CPU throttling (#127) ----------------
@@ -782,6 +818,7 @@ pub(super) fn open_window(
     let tick_local = local_snap.clone();
     let tick_net = local_net_hist.clone();
     let tick_activity = activity.clone();
+    let tick_rdp = rdp_host.clone();
     let mut bg_tick = 0u32;
     let timer = slint::Timer::default();
     timer.start(
@@ -817,6 +854,9 @@ pub(super) fn open_window(
 
             // Everything (status, CPU/mem/swap, both graphs) follows the
             // active tab; refresh_sidebar reads the stores we just updated.
+            // RDP tabs have no sampler of their own — their numbers are the
+            // session's own counters, turned into rates here.
+            super::rdp_tabs::sample_sessions(&tick_rdp);
             if sidebar_updates_visible(&window) {
                 refresh_sidebar(&window, &tick_statuses, &tick_local, &tick_net);
             }
@@ -856,6 +896,15 @@ pub(super) fn open_window(
                 None => center_window(&w),
             }
         });
+    }
+
+    // Seed the explicit logical size *before* `window.show()` creates the
+    // native surface so winit/Wayland builds the initial surface at the saved
+    // dimensions instead of `preferred-width`/`preferred-height` (1440×900).
+    if let Some((ww, wh)) = pending_window_size_restore.get() {
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(ww.max(720.0), wh.max(420.0)));
     }
 
     // The old entry point was window.run(), which shows the window before

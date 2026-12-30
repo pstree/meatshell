@@ -28,6 +28,8 @@ JVM 压到几十 MB 原生级别。
 
 下载 `meatshell-*-windows-x86_64.zip`，解压后双击 `meatshell.exe`。
 
+系统要求 **Windows 10（1607）或更高，含 Windows Server 2016+**。Windows 8.1 / Server 2012 R2 缺少 GUI 依赖使用的 `SystemParametersInfoForDpi`（Windows 10 1607 才引入），双击会提示「无法定位程序输入点」；这是系统 API 缺失，不是安装包损坏，升级系统后即可正常运行（MSI 安装器会在安装前拦截并提示）。
+
 ### Linux
 
 ```bash
@@ -43,6 +45,14 @@ chmod +x install-linux.sh && ./install-linux.sh
 `/usr/local/share/icons/hicolor/512x512/apps/meatshell.png`，并清理旧版 tar 包留下的用户级同名启动器。
 
 > 需要 glibc ≥ 2.35（Ubuntu 22.04+ / Debian 12+）。Wayland 下首次装完图标可能要注销重登一次。
+
+Debian / Ubuntu 也可以直接装 `.deb`，Fedora / RHEL / openSUSE 装 `.rpm`（x86_64 与 aarch64 都有）。
+以这两种方式安装后，应用内的一键更新会通过 apt / dnf 完成：
+
+```bash
+sudo apt install ./meatshell-*-linux-x86_64.deb   # Debian / Ubuntu
+sudo dnf install ./meatshell-*-linux-x86_64.rpm   # Fedora / RHEL
+```
 
 从源码 `cargo run`（Linux Mint / Ubuntu / Debian）需要先安装 Slint/winit/rfd 等用到的系统开发包：
 
@@ -98,7 +108,7 @@ open /Applications/meatshell.app
   - 连接后的 Tunnel 面板可新建、停止、重新启动和删除转发；可保存到当前 SSH 会话，并选择下次连接时是否自动启用。
 - [x] 系统托盘：关闭主窗口后会话继续运行；从托盘恢复或新建窗口，选择“退出”才结束程序。
 - [x] 快捷命令 + 命令输入框（可群发到所有会话）+ 命令历史
-- [x] 串口 / Telnet 会话
+- [x] 串口 / Telnet 会话；右键串口标签页可断开并释放端口，保留日志，之后在同一标签页用原配置重连
 - [x] RDP 远程桌面：只保存主机 / 端口 / 用户名 / 密码 / 域，分辨率可选全屏 / 常见分辨率 / 自定义，连接时交给远程桌面客户端（Windows 用系统自带 `mstsc`；Linux / macOS 用 FreeRDP 的 `xfreerdp3` / `xfreerdp`，需自行安装，Flatpak 版已内置）
   - Linux / macOS 的 RDP 会话可单独设置证书策略、网络类型、声音、剪贴板、GFX 和旧版 TLS 兼容选项。高级参数每行填写一个 FreeRDP 参数，例如 `/bpp:24` 或 `/drive:资料,/tmp/中文路径`；也支持 `网络=局域网`、`音频=开` 等中文别名以及 `network=lan`、`sound=on` 等英文别名。点击“预览 FreeRDP 参数”可查看最终参数列表（不包含保存的密码）。主机、账号、密码、证书及分辨率等冲突参数不能在高级参数中覆盖；密码始终通过标准输入传递。Windows 的 `mstsc` 不使用这些 FreeRDP 专属参数。
 - [x] 出站代理（SOCKS5 / HTTP）
@@ -111,10 +121,6 @@ open /Applications/meatshell.app
 彩色 emoji 图形来自 [Twemoji](https://github.com/jdecked/twemoji)，按
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 使用；完整署名见
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
-
-### 计划中
-
-- [ ] 会话密码改用 OS 钥匙串存储
 
 ## 技术栈
 
@@ -132,6 +138,14 @@ open /Applications/meatshell.app
 ```bash
 cargo run --release
 ```
+
+从源码运行时，内嵌远程桌面要解码 H.264 还需要一个 OpenH264 共享库（安装包已经带了）。放到可执行文件旁边即可，或者用脚本按平台抓取并校验 Cisco 官方发布件：
+
+```bash
+./scripts/fetch_openh264.sh macos aarch64 target/release/libopenh264.dylib   # 平台/架构见脚本开头
+```
+
+没有这个库也能连远程桌面，只是退回 RemoteFX 编码。
 
 首次启动会在 `%APPDATA%/meatshell/sessions.json` 建立空的会话库。点击右上
 角 **“＋ 新建会话”** 添加第一台服务器。
@@ -218,6 +232,17 @@ MCP 新增 `import_sessions`，参数为 `local_path` 和可选的 `dry_run`（�
 
 如需让某台服务器仅供手动使用，在该会话的编辑窗口中取消勾选 **允许 MCP 访问此会话**：
 MCP 将无法列出、连接该会话，也无法经由它跳转；CLI 不受影响。
+
+#### 运维能力：执行上下文、sudo 与审计
+
+`run_command`（以及 `meatshell cli exec`）支持以下可选参数：
+
+- `cwd`：在指定远程目录中执行（无法进入时退出码为 125）。
+- `env`：为命令设置环境变量，如 `{"APP_ENV": "prod"}`。变量值在命令启动时会出现在远程主机的进程列表中，不要用来传递密钥。
+- `stdin`：写入命令标准输入的文本（如 `"y\n"` 回答确认提示），写完即关闭输入，交互式提示不会再卡到超时。
+- `sudo` / `run_as`：以 root 或指定账户运行。需要在 MCP 设置中额外开启 **允许 sudo / 以其他用户运行**（默认关闭）；会话已保存的密码通过标准输入交给 `sudo -S`，不会出现在命令行或返回结果中。没有保存密码时以 `sudo -n` 运行，需要密码则立即失败。sudo 认证失败时退出码为 126。
+
+**操作审计日志**默认开启：每次 MCP / CLI 对远程主机的操作（命令、文件读取与传输、导入）都会追加到 `sessions.json` 旁的 `mcp-audit.jsonl`，记录时间、入口、目标主机、请求内容（密码、令牌等已脱敏，环境变量只记名称，stdin 只记字节数）和结果（不记录命令输出）。每条记录带有前一条的 SHA-256，组成哈希链，中途修改或删除记录会被检测出来。可用 MCP 工具 `list_audit_log` 或 `meatshell cli audit --host <主机>` 按主机查看。
 
 然后在支持 stdio MCP 的客户端中添加名为 `meatshell` 的服务：
 

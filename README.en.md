@@ -16,7 +16,7 @@ the tens-of-MB range of a native binary.
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/02-terminal-htop.png" alt="Terminal + SFTP" width="800"><br>
+  <img src="docs/screenshots/02-terminal-htop-en.png" alt="Terminal + SFTP" width="800"><br>
   <em>Tabbed terminal (full-screen btop) + SFTP file browser + remote resource monitoring</em>
 </p>
 
@@ -29,6 +29,8 @@ Every `v*` tag triggers a GitHub Actions build that produces native binaries for
 ### Windows
 
 Download `meatshell-*-windows-x86_64.zip`, unzip, and run `meatshell.exe`.
+
+Requires **Windows 10 (1607) or newer, including Windows Server 2016+**. Windows 8.1 / Server 2012 R2 lack `SystemParametersInfoForDpi` (introduced in Windows 10 1607), which the GUI stack imports, so launching shows "entry point not found"; that is a missing system API rather than a broken download, and upgrading the OS fixes it. The MSI installer refuses to install on those systems and explains why.
 
 ### Linux
 
@@ -47,6 +49,15 @@ stale same-named user launcher left by older tarball installers.
 
 > Requires glibc ≥ 2.35 (Ubuntu 22.04+ / Debian 12+). On Wayland you may need to
 > log out/in once after installing the icon.
+
+Debian / Ubuntu can install the `.deb` instead, and Fedora / RHEL / openSUSE the
+`.rpm` (both for x86_64 and aarch64). Installed either way, the in-app one-click
+update goes through apt / dnf:
+
+```bash
+sudo apt install ./meatshell-*-linux-x86_64.deb   # Debian / Ubuntu
+sudo dnf install ./meatshell-*-linux-x86_64.rpm   # Fedora / RHEL
+```
 
 Building from source with `cargo run` on Linux Mint / Ubuntu / Debian requires
 the Slint/winit/rfd system development packages:
@@ -103,7 +114,7 @@ open /Applications/meatshell.app
   - The connected session's Tunnels panel can add, stop, restart, and delete forwards. Rules can be saved to the SSH session with optional automatic startup on reconnect.
 - [x] System tray: closing the main window keeps sessions running; restore or create a window from the tray, or choose Quit to exit.
 - [x] Quick commands + command box (broadcast to all sessions) + command history
-- [x] Serial / Telnet sessions
+- [x] Serial / Telnet sessions; right-click a serial tab to release the port without losing its scrollback, then reconnect with the original settings
 - [x] RDP remote desktop: stores host / port / user / password / domain with a resolution choice (full screen / common sizes / custom) and hands the session to a remote desktop client (`mstsc` on Windows; FreeRDP's `xfreerdp3` / `xfreerdp` on Linux / macOS — install it yourself, or use the Flatpak build, which bundles it)
   - On Linux / macOS, each RDP session can select certificate policy, network profile, sound, clipboard, GFX, and legacy TLS compatibility. Advanced arguments accept one native FreeRDP argument per line (for example `/bpp:24` or `/drive:share,/tmp/path`) or supported aliases such as `network=lan`, `sound=on`, `网络=局域网`, and `音频=开`. Preview shows the final argument list without the saved password. Host, identity, certificate, and display switches cannot be overridden there; passwords stay on stdin. These FreeRDP options do not apply to Windows `mstsc`.
 - [x] Outbound proxy (SOCKS5 / HTTP)
@@ -116,10 +127,6 @@ open /Applications/meatshell.app
 Color emoji graphics are provided by [Twemoji](https://github.com/jdecked/twemoji)
 under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). See
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the full attribution.
-
-### Planned
-
-- [ ] Store session passwords in the OS keychain
 
 ## Tech stack
 
@@ -236,6 +243,17 @@ First open **Settings → Interface → MCP** in MeatShell:
 To keep a server manual-only, untick **Allow MCP access to this session** in its
 session editor: MCP can then neither list nor connect to it, nor route through it
 as a jump host. The CLI is unaffected.
+
+#### Operations: execution context, sudo and auditing
+
+`run_command` (and `meatshell cli exec`) accept these optional arguments:
+
+- `cwd`: run in this remote directory (exit status 125 if it cannot be entered).
+- `env`: environment variables for the command, e.g. `{"APP_ENV": "prod"}`. Values appear in the remote host's process list while the command starts, so do not pass secrets this way.
+- `stdin`: text written to the command's input (e.g. `"y\n"` to answer a confirmation). Input is then closed, so interactive prompts no longer hang until the timeout.
+- `sudo` / `run_as`: run as root or as the named account. Requires the extra **Allow sudo / run as another user** MCP setting (off by default). The session's saved password is piped to `sudo -S` on stdin and never appears in the command line or the result. Without a saved password the command runs with `sudo -n` and fails at once if a password would be needed. A rejected password ends with exit status 126.
+
+The **audit log** is on by default. Every MCP or CLI operation against a remote host (commands, file reads and transfers, imports) is appended to `mcp-audit.jsonl` beside `sessions.json`: time, frontend, target host, the request (passwords, tokens and similar redacted; environment variables by name only; stdin by size only) and the outcome. Command output is never logged. Each record carries the SHA-256 of the one before it, so editing or deleting a record in the middle is detected. Review it per host with the `list_audit_log` MCP tool or `meatshell cli audit --host <host>`.
 
 Then register a stdio MCP server named `meatshell` in your MCP-capable client:
 

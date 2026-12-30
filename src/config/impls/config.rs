@@ -9,6 +9,12 @@
 //! which is also where every pre-0.4.15 version stored its data — so existing
 //! installs keep working untouched. See [`data_dir`].
 //!
+//! A macOS `.app` bundle is never treated as portable (#587): writing into
+//! `Contents/MacOS/` breaks the bundle's code signature (`ipc.sock` is a
+//! resource type the seal rejects) and every upgrade replaces the bundle, so
+//! data there would be lost. A bundled build always uses
+//! `~/Library/Application Support/dev.meatshell.meatshell`.
+//!
 //! ## Password encryption
 //!
 //! Passwords are **not** stored in plaintext.  On first launch a random
@@ -42,6 +48,9 @@ use super::structs::*;
 
 #[path = "import.rs"]
 mod import;
+#[path = "backup.rs"]
+mod backup;
+pub(crate) use backup::*;
 
 // ── Data directory resolution (portable-first, #141) ──────────────────────────
 //
@@ -73,12 +82,10 @@ pub fn log_dir() -> PathBuf {
         return log;
     }
     // Portable: <exe_dir>/log, sibling of the portable config/ folder.
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            let log = parent.join("log");
-            if fs::create_dir_all(&log).is_ok() && dir_is_writable(&log) {
-                return log;
-            }
+    if let Some(parent) = portable_base_dir() {
+        let log = parent.join("log");
+        if fs::create_dir_all(&log).is_ok() && dir_is_writable(&log) {
+            return log;
         }
     }
     // Resolve independently from portable configuration storage.
@@ -109,8 +116,156 @@ fn legacy_data_dir() -> Option<PathBuf> {
 
 /// Portable location: a `config/` folder beside the executable.
 fn portable_data_dir() -> Option<PathBuf> {
+    Some(portable_base_dir()?.join("config"))
+}
+
+/// The folder a portable install keeps `config/` and `log/` in: the
+/// executable's own folder, except inside a macOS `.app` bundle, which must
+/// stay read-only (#587).
+fn portable_base_dir() -> Option<PathBuf> {
+    let exe = installed_exe()?;
+    if app_bundle_of(&exe).is_some() {
+        return None;
+    }
+    Some(exe.parent()?.to_path_buf())
+}
+
+/// The executable's real location, with symlinks resolved (#588). Started
+/// through a link such as `/usr/local/bin/meatshell` (a common way to put
+/// `meatshell mcp serve` on PATH), `current_exe` can report the link itself;
+/// every path derived from it would then point at a second, stale profile
+/// beside the link instead of the installation's own one.
+fn installed_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    Some(exe.parent()?.join("config"))
+    Some(resolve_exe_link(&exe).unwrap_or(exe))
+}
+
+#[cfg(not(windows))]
+fn resolve_exe_link(exe: &Path) -> Option<PathBuf> {
+    exe.canonicalize().ok()
+}
+
+/// Windows canonical paths come back in `\\?\` form; keep the plain
+/// drive-letter form the rest of the app prints and compares. Anything else
+/// (a UNC share) keeps the path as launched.
+#[cfg(windows)]
+fn resolve_exe_link(exe: &Path) -> Option<PathBuf> {
+    let real = exe.canonicalize().ok()?;
+    let plain = real.to_str()?.strip_prefix(r"\\?\")?;
+    let bytes = plain.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    Some(PathBuf::from(plain))
+}
+
+/// The data dir when it was chosen implicitly (no `--data-dir`,
+/// `MEATSHELL_DATA_DIR` or sidecar). Automation reports it so an MCP client
+/// can tell which profile it is reading (#588); an explicitly selected
+/// profile, which the HTTP transport always uses, is not echoed back.
+pub fn implicit_data_dir() -> Option<PathBuf> {
+    PINNED_DATA_DIR.get().is_none().then(data_dir)
+}
+
+/// The `.app` bundle an executable at `<bundle>.app/Contents/MacOS/<exe>`
+/// belongs to.
+fn app_bundle_of(exe: &Path) -> Option<&Path> {
+    exe.parent()
+        .filter(|dir| dir.file_name().is_some_and(|n| n == "MacOS"))
+        .and_then(Path::parent)
+        .filter(|dir| dir.file_name().is_some_and(|n| n == "Contents"))
+        .and_then(Path::parent)
+        .filter(|dir| dir.extension().is_some_and(|ext| ext == "app"))
+}
+
+/// True when `path` is inside some `<name>.app/Contents/` tree.
+fn is_inside_app_bundle(path: &Path) -> bool {
+    path.ancestors().any(|dir| {
+        dir.extension().is_some_and(|ext| ext == "app") && path.starts_with(dir.join("Contents"))
+    })
+}
+
+/// Builds before #587 kept their data in `<bundle>.app/Contents/MacOS/config`.
+/// If that folder still exists, carry its data over to the per-user dir: the
+/// whole profile when the per-user dir has no `sessions.json` yet, and any
+/// `known_hosts` entries it lacks (the old mirror only copied `known_hosts`
+/// when sessions were saved). The bundle copy is left in place, untouched.
+fn migrate_from_app_bundle(bundle_config: &Path, user_dir: &Path) {
+    if !bundle_config.is_dir() || bundle_config == user_dir {
+        return;
+    }
+    let _ = fs::create_dir_all(user_dir);
+    restore_user_backup_if_needed(user_dir, bundle_config);
+    merge_known_hosts(&bundle_config.join("known_hosts"), &user_dir.join("known_hosts"));
+}
+
+/// Append to `dst` every line of `src` it does not already contain.
+fn merge_known_hosts(src: &Path, dst: &Path) {
+    let Ok(incoming) = fs::read_to_string(src) else {
+        return;
+    };
+    let existing = fs::read_to_string(dst).unwrap_or_default();
+    let known: std::collections::HashSet<&str> = existing.lines().map(str::trim).collect();
+    let missing: Vec<&str> = incoming
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !known.contains(line.trim()))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let mut merged = existing;
+    if !merged.is_empty() && !merged.ends_with('\n') {
+        merged.push('\n');
+    }
+    for line in &missing {
+        merged.push_str(line);
+        merged.push('\n');
+    }
+    match fs::write(dst, merged) {
+        Ok(()) => tracing::info!(
+            "merged {} known_hosts entries from {}",
+            missing.len(),
+            src.display()
+        ),
+        Err(e) => tracing::warn!("failed to merge {} into {}: {e}", src.display(), dst.display()),
+    }
+}
+
+/// Startup diagnostics for a data dir that cannot work well (#587).
+fn warn_if_unsuitable(dir: &Path) {
+    if is_inside_app_bundle(dir) {
+        tracing::warn!(
+            "data dir {} is inside an .app bundle: writing there breaks code signing and an upgrade replaces it",
+            dir.display()
+        );
+    } else if !dir_is_writable(dir) {
+        tracing::warn!("data dir {} is not writable; settings and sessions cannot be saved", dir.display());
+    } else if PINNED_DATA_DIR.get().is_none() && is_on_search_path(dir) {
+        tracing::warn!(
+            "data dir {} sits in a folder on PATH: package managers may clean it up, and an app installed elsewhere keeps a separate profile",
+            dir.display()
+        );
+    }
+}
+
+/// True when the folder holding `dir` (the portable install folder) is one of
+/// the `PATH` entries, like `/usr/local/bin` (#588).
+fn is_on_search_path(dir: &Path) -> bool {
+    let Some(parent) = dir.parent() else {
+        return false;
+    };
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    path_list_contains(&path, parent)
+}
+
+fn path_list_contains(path_var: &std::ffi::OsStr, folder: &Path) -> bool {
+    let same = |a: &Path, b: &Path| {
+        a == b
+            || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+    };
+    std::env::split_paths(path_var).any(|entry| !entry.as_os_str().is_empty() && same(&entry, folder))
 }
 
 /// True only if we can actually create and write a file in `dir` — Program Files
@@ -128,10 +283,24 @@ fn dir_is_writable(dir: &Path) -> bool {
 }
 
 fn resolve_data_dir() -> PathBuf {
+    let dir = resolve_data_dir_inner();
+    warn_if_unsuitable(&dir);
+    dir
+}
+
+fn resolve_data_dir_inner() -> PathBuf {
     if let Some(dir) = PINNED_DATA_DIR.get() {
         return dir.clone();
     }
     let legacy = legacy_data_dir();
+
+    // A bundled macOS build skips the portable dir entirely (see
+    // `portable_base_dir`); pick up what an older build left in the bundle.
+    if let (Some(exe), Some(user_dir)) = (installed_exe(), legacy.as_ref()) {
+        if let Some(exe_dir) = app_bundle_of(&exe).and(exe.parent()) {
+            migrate_from_app_bundle(&exe_dir.join("config"), user_dir);
+        }
+    }
 
     if let Some(portable) = portable_data_dir() {
         // Already a portable install → keep using it (nothing to migrate).
@@ -248,9 +417,12 @@ fn normalize_hex_color(value: &str) -> Option<String> {
     Some(format!("#{}", digits.to_ascii_uppercase()))
 }
 
+/// How many working folders per agent launcher are kept for the picker.
+const AGENT_DIRECTORY_HISTORY: usize = 8;
+
 /// A brand-new config (no file yet, or the old one was corrupt). Seeds the
 /// new-user default layout (#new-user-defaults): ms wallpaper, welcome page as
-/// a left sidebar, resource panel docked right, 15% wallpaper transparency, and
+/// a left sidebar, resource panel docked right, 60% wallpaper transparency, and
 /// marks the migration done so it isn't re-applied.
 fn fresh_config() -> ConfigFile {
     ConfigFile {
@@ -298,12 +470,23 @@ fn migrate_defaults(cfg: &mut ConfigFile) -> bool {
     {
         cfg.wallpaper_overlay = DEFAULT_WALLPAPER_OVERLAY;
     }
-    // rev 3: reduce the default transparency from 38% to 15%. Only advance
-    // users still on the previous default; preserve every custom slider value.
+    // rev 3: users still on the very first default move to the current one;
+    // every custom slider value is preserved.
     if cfg.defaults_rev < 3
         && (cfg.wallpaper_overlay - PREVIOUS_DEFAULT_WALLPAPER_OVERLAY).abs() < 0.005
     {
         cfg.wallpaper_overlay = DEFAULT_WALLPAPER_OVERLAY;
+    }
+    // rev 4: the separate "backdrop layer opacity" slider was the one that
+    // actually changed how strongly the wallpaper showed, so carry its value
+    // into the single wallpaper-transparency setting (which now drives every
+    // window/page) and retire the field.
+    if cfg.defaults_rev < 4 {
+        cfg.wallpaper_overlay = cfg
+            .wallpaper_gap_dim
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or(DEFAULT_WALLPAPER_OVERLAY);
+        cfg.wallpaper_gap_dim = None;
     }
     cfg.defaults_rev = DEFAULTS_REV;
     true
@@ -334,35 +517,184 @@ fn dedup_keep_last(items: &mut Vec<String>) {
     }
 }
 
+/// Canonical form of a Quick Connect label colour (#561): `#rgb` or
+/// `#rrggbb` (any case, surrounding blanks ignored) → lowercase `#rrggbb`.
+/// Anything else is rejected, so a hand-edited config can never feed the UI
+/// an unparsable colour.
+pub(crate) fn normalize_label_color(raw: &str) -> Option<String> {
+    let hex = raw.trim().strip_prefix('#')?;
+    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        6 => Some(format!("#{}", hex.to_ascii_lowercase())),
+        3 => Some(
+            hex.chars()
+                .flat_map(|c| [c, c])
+                .collect::<String>()
+                .to_ascii_lowercase(),
+        )
+        .map(|hex| format!("#{hex}")),
+        _ => None,
+    }
+}
+
 /// Display-only session groups that must never be persisted as user folders.
 /// `default` maps to an empty group; `system` is owned by built-in local shells.
+/// A nested path is judged by its top folder, so nothing can be filed under
+/// `system/…` either (#590).
 pub(crate) fn is_reserved_session_group(name: &str) -> bool {
-    name.eq_ignore_ascii_case("default") || name.eq_ignore_ascii_case("system")
+    let top = name.split(GROUP_SEPARATOR).next().unwrap_or("").trim();
+    top.eq_ignore_ascii_case("default") || top.eq_ignore_ascii_case("system")
+}
+
+// ── Nested session groups (#590) ─────────────────────────────────────────
+// A group is a path: "Project/dev" is the folder "dev" inside "Project". The
+// `group` field keeps its old meaning for flat names, so configs written
+// before #590 need no migration, and a parent folder exists implicitly as
+// soon as anything is filed beneath it.
+
+pub(crate) const GROUP_SEPARATOR: char = '/';
+
+/// Canonical form of a group path: segments trimmed, empty ones dropped
+/// (" a // b " → "a/b"). Zero-width padding is trimmed too, so an imported
+/// name such as "\u{200b}" becomes empty and is filtered out instead of
+/// rendering as a nameless folder row (#647).
+pub(crate) fn normalize_group_path(raw: &str) -> String {
+    raw.split(GROUP_SEPARATOR)
+        .map(|segment| segment.trim_matches(is_group_padding))
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Whitespace plus the invisible characters external exports pad names with:
+/// zero-width space/joiners, word joiner, the bidi marks and the BOM.
+fn is_group_padding(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}')
+}
+
+/// "a/b/c" → Some("a/b"); a top-level folder has no parent.
+pub(crate) fn group_parent(path: &str) -> Option<&str> {
+    path.rfind(GROUP_SEPARATOR).map(|i| &path[..i])
+}
+
+/// "a/b/c" → "c".
+pub(crate) fn group_leaf(path: &str) -> &str {
+    path.rsplit(GROUP_SEPARATOR).next().unwrap_or(path)
+}
+
+/// Nesting level: 0 for a top-level folder.
+pub(crate) fn group_depth(path: &str) -> usize {
+    path.matches(GROUP_SEPARATOR).count()
+}
+
+/// `path` is `root` itself or lies anywhere beneath it.
+pub(crate) fn group_in_subtree(path: &str, root: &str) -> bool {
+    path == root
+        || (path.len() > root.len()
+            && path.starts_with(root)
+            && path[root.len()..].starts_with(GROUP_SEPARATOR))
+}
+
+/// Proper ancestors, nearest first: "a/b/c" → "a/b", "a".
+pub(crate) fn group_ancestors(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(group_parent(path), |p| group_parent(p))
+}
+
+/// Tree order: compare segment by segment, case-insensitively, so a folder
+/// always sorts directly above its own subfolders ("a" < "a/b" < "a-x").
+///
+/// A folder the user moved by hand (#654) ranks by its place in the saved order
+/// at its own level; the rest follow alphabetically.
+fn group_sort_key(
+    path: &str,
+    ranks: &std::collections::HashMap<&str, usize>,
+) -> Vec<(usize, String)> {
+    let mut end = 0;
+    path.split(GROUP_SEPARATOR)
+        .map(|segment| {
+            end += segment.len();
+            let rank = ranks.get(&path[..end]).copied().unwrap_or(usize::MAX);
+            end += GROUP_SEPARATOR.len_utf8();
+            (rank, segment.to_lowercase())
+        })
+        .collect()
 }
 
 /// Named display groups: explicit folders ∪ the groups sessions are filed
 /// under, with reserved names and ungrouped excluded, de-duplicated and
-/// sorted case-insensitively. The single source of truth for group display
+/// sorted by the user's own `order`, then case-insensitively. The single source of truth for group display
 /// order — shared by the welcome list, drag-reorder target finding and the
 /// group dropdown; if these ever drift, drop targets and rendered rows
 /// disagree (#41).
-pub(crate) fn named_display_groups(explicit: &[String], sessions: &[Session]) -> Vec<String> {
-    let mut named: Vec<String> = explicit
-        .iter()
-        .filter(|group| !is_reserved_session_group(group.trim()))
-        .cloned()
-        .chain(
-            sessions
-                .iter()
-                .filter(|session| {
-                    !session.group.is_empty() && !is_reserved_session_group(session.group.trim())
-                })
-                .map(|session| session.group.clone()),
-        )
-        .collect();
-    named.sort_by_key(|group| group.to_lowercase());
+///
+/// Nested paths (#590) bring their ancestors along — "a/b" alone lists "a"
+/// then "a/b" — and the order is tree order (see `group_sort_key`).
+pub(crate) fn named_display_groups(
+    explicit: &[String],
+    sessions: &[Session],
+    order: &[String],
+) -> Vec<String> {
+    let leaves = explicit.iter().cloned().chain(
+        sessions
+            .iter()
+            .filter(|session| !session.group.is_empty())
+            .map(|session| session.group.clone()),
+    );
+    let mut named: Vec<String> = Vec::new();
+    for group in leaves {
+        if is_reserved_session_group(group.trim()) || group.trim().is_empty() {
+            continue;
+        }
+        named.extend(group_ancestors(&group).map(str::to_string));
+        named.push(group);
+    }
+    let ranks = order.iter().enumerate().map(|(i, g)| (g.as_str(), i)).collect();
+    named.sort_by_cached_key(|group| (group_sort_key(group, &ranks), group.clone()));
     named.dedup();
     named
+}
+
+/// Bring every stored group path to canonical form (#590): sessions, explicit
+/// folders, the collapsed list and folder colours. Hand-edited or imported
+/// configs may carry " a / b "; the display compares paths exactly.
+fn normalize_session_group_paths(cfg: &mut ConfigFile) -> bool {
+    let mut changed = false;
+    let mut fix = |value: &mut String| {
+        let normalized = normalize_group_path(value);
+        if *value != normalized {
+            *value = normalized;
+            changed = true;
+        }
+    };
+    for session in &mut cfg.sessions {
+        fix(&mut session.group);
+    }
+    for group in &mut cfg.groups {
+        fix(group);
+    }
+    if let Some(groups) = &mut cfg.collapsed_session_groups {
+        for group in groups.iter_mut() {
+            fix(group);
+        }
+    }
+    for group in &mut cfg.session_group_order {
+        fix(group);
+    }
+    let colors = std::mem::take(&mut cfg.session_group_colors);
+    for (group, color) in colors {
+        let mut key = group;
+        fix(&mut key);
+        if !key.is_empty() {
+            cfg.session_group_colors.insert(key, color);
+        }
+    }
+    let before = cfg.groups.len();
+    cfg.groups.retain(|group| !group.is_empty());
+    cfg.groups.dedup();
+    changed |= cfg.groups.len() != before;
+    changed
 }
 
 /// Repair configurations created before #316/#324, when the Move-to menu exposed
@@ -453,9 +785,26 @@ impl ConfigStore {
                 }
             }
         }
+        for credential in &mut cfg.credentials {
+            if let Some(plain) = Self::try_decrypt(key, credential.password.as_str()) {
+                credential.password = Secret::new(plain);
+            }
+            if let Some(plain) = Self::try_decrypt(key, credential.private_key_inline.as_str()) {
+                credential.private_key_inline = Secret::new(plain);
+            }
+        }
         if let Some(plain) = Self::try_decrypt(key, cfg.webdav_password.as_str()) {
             cfg.webdav_password = Secret::new(plain);
         }
+    }
+
+    /// Fill every linked session's login from its saved credential (#526).
+    fn apply_all_credentials(cfg: &mut ConfigFile) {
+        let credentials = std::mem::take(&mut cfg.credentials);
+        for session in &mut cfg.sessions {
+            crate::config::apply_linked_credential(&credentials, session);
+        }
+        cfg.credentials = credentials;
     }
 
     // ── Key file management ───────────────────────────────────────────────
@@ -540,12 +889,14 @@ impl ConfigStore {
                         }
                     }
                     Self::decrypt_local_secrets(&key, &mut cfg);
+                    Self::apply_all_credentials(&mut cfg);
                     // Clean up any duplicate history accumulated before #113,
                     // keeping the last (most recent) occurrence of each command.
                     dedup_keep_last(&mut cfg.command_history);
                     // `system` and `default` are display-only group names. Older
                     // builds allowed moving saved servers into `system`, creating
                     // a duplicate empty-menu folder (#316, #324).
+                    migrated |= normalize_session_group_paths(&mut cfg);
                     migrated |= normalize_reserved_session_groups(&mut cfg);
                     // One-time push of the new default layout to existing users
                     // (only for items they never changed). (#new-user-defaults)
@@ -570,6 +921,7 @@ impl ConfigStore {
         };
         drop(load_lock);
         store.apply_ssh_keepalive();
+        store.apply_external_editor();
         // Persist the migration so it runs exactly once (and so a later opt-out —
         // e.g. turning the welcome sidebar back off — isn't reverted next launch).
         if migrated {
@@ -630,14 +982,19 @@ impl ConfigStore {
 
         // Cross-group hop. Display order: "default" first (only when ungrouped
         // sessions exist), then named groups — explicit folders ∪ sessions'
-        // groups — alphabetically. Collapsed groups are skipped: their rows
+        // groups — in display order. Collapsed groups are skipped: their rows
         // are hidden, so a card must never land inside one.
         let Some(collapsed_groups) = self.cache.collapsed_session_groups.clone() else {
             // Mirrors build_session_rows: no collapse list = everything
             // collapsed, so no visible target group can exist.
             return false;
         };
-        let is_collapsed = |name: &str| collapsed_groups.iter().any(|g| g == name);
+        // A folder inside a collapsed folder is hidden as well (#590).
+        let is_collapsed = |name: &str| {
+            std::iter::once(name)
+                .chain(group_ancestors(name))
+                .any(|folder| collapsed_groups.iter().any(|g| g == folder))
+        };
 
         let mut display: Vec<String> = Vec::new();
         if self
@@ -651,6 +1008,7 @@ impl ConfigStore {
         display.extend(named_display_groups(
             &self.cache.groups,
             &self.cache.sessions,
+            &self.cache.session_group_order,
         ));
 
         let Some(pos) = display.iter().position(|g| g == &group) else {
@@ -712,9 +1070,12 @@ impl ConfigStore {
                 forward.id = uuid::Uuid::new_v4().to_string();
             }
         }
+        // Canonical nested path (#590): " a / b " and "a/b" are one folder.
+        session.group = normalize_group_path(&session.group);
         if is_reserved_session_group(session.group.trim()) {
             session.group.clear();
         }
+        crate::config::apply_linked_credential(&self.cache.credentials, &mut session);
         if let Some(existing) = self.cache.sessions.iter_mut().find(|s| s.id == session.id) {
             *existing = session;
         } else {
@@ -757,6 +1118,63 @@ impl ConfigStore {
 
     pub fn get(&self, id: &str) -> Option<&Session> {
         self.cache.sessions.iter().find(|s| s.id == id)
+    }
+
+    // ── Saved credentials (#526) ──────────────────────────────────────────
+
+    pub fn credentials(&self) -> &[Credential] {
+        &self.cache.credentials
+    }
+
+    pub fn credential(&self, id: &str) -> Option<&Credential> {
+        self.cache.credentials.iter().find(|c| c.id == id)
+    }
+
+    /// Fill a session's login from its linked credential, as `upsert` does.
+    /// For drafts that are tested before they are saved.
+    pub fn apply_credential(&self, session: &mut Session) {
+        crate::config::apply_linked_credential(&self.cache.credentials, session);
+    }
+
+    /// Number of saved sessions that log in with credential `id`.
+    pub fn credential_usage(&self, id: &str) -> usize {
+        self.cache
+            .sessions
+            .iter()
+            .filter(|s| s.credential_id == id)
+            .count()
+    }
+
+    /// Add or replace a credential, then push the new login into every
+    /// session that uses it. Blank names are rejected.
+    pub fn upsert_credential(&mut self, mut credential: Credential) -> bool {
+        credential.name = credential.name.trim().to_string();
+        credential.user = credential.user.trim().to_string();
+        if credential.name.is_empty() {
+            return false;
+        }
+        if credential.auth != AuthMethod::Key {
+            credential.private_key_path.clear();
+            credential.private_key_inline = Secret::default();
+        }
+        if let Some(existing) = self.cache.credentials.iter_mut().find(|c| c.id == credential.id) {
+            *existing = credential;
+        } else {
+            self.cache.credentials.push(credential);
+        }
+        Self::apply_all_credentials(&mut self.cache);
+        true
+    }
+
+    /// Delete a credential. Sessions that used it keep a copy of the login as
+    /// their own, so nothing stops working.
+    pub fn remove_credential(&mut self, id: &str) {
+        self.cache.credentials.retain(|c| c.id != id);
+        for session in &mut self.cache.sessions {
+            if session.credential_id == id {
+                session.credential_id.clear();
+            }
+        }
     }
 
     pub fn download_dir(&self) -> &str {
@@ -890,6 +1308,12 @@ impl ConfigStore {
     pub fn set_right_click_copy(&mut self, enabled: bool) {
         self.cache.right_click_copy = enabled;
     }
+    pub fn osc52_clipboard_enabled(&self) -> bool {
+        !self.cache.osc52_clipboard_disabled
+    }
+    pub fn set_osc52_clipboard_enabled(&mut self, enabled: bool) {
+        self.cache.osc52_clipboard_disabled = !enabled;
+    }
 
     pub fn set_paste_confirm_enabled(&mut self, enabled: bool) {
         self.cache.paste_confirm_disabled = !enabled;
@@ -897,6 +1321,14 @@ impl ConfigStore {
 
     pub fn extra_paste_shortcuts_enabled(&self) -> bool {
         !self.cache.extra_paste_shortcuts_disabled
+    }
+
+    pub fn prompt_hint_enabled(&self) -> bool {
+        !self.cache.prompt_hint_disabled
+    }
+
+    pub fn set_prompt_hint_enabled(&mut self, enabled: bool) {
+        self.cache.prompt_hint_disabled = !enabled;
     }
 
     pub fn set_extra_paste_shortcuts_enabled(&mut self, enabled: bool) {
@@ -926,6 +1358,27 @@ impl ConfigStore {
 
     pub fn editor_embedded(&self) -> bool {
         self.cache.editor_embedded
+    }
+
+    /// External editor for "Edit with external editor" (#553): (program, args).
+    pub fn external_editor(&self) -> (&str, &str) {
+        (&self.cache.external_editor, &self.cache.external_editor_args)
+    }
+
+    /// Store the external editor and use it for files opened from now on.
+    pub fn set_external_editor(&mut self, program: &str, args: &str) {
+        let program = program.trim().trim_matches('"').trim();
+        self.cache.external_editor = program.to_string();
+        self.cache.external_editor_args = if program.is_empty() {
+            String::new()
+        } else {
+            args.trim().to_string()
+        };
+        self.apply_external_editor();
+    }
+
+    fn apply_external_editor(&self) {
+        crate::sftp::set_external_editor(&self.cache.external_editor, &self.cache.external_editor_args);
     }
 
     pub fn set_editor_embedded(&mut self, embedded: bool) {
@@ -1147,6 +1600,70 @@ impl ConfigStore {
         &self.cache.custom_agents
     }
 
+    /// Folder agent launchers start in (#629); empty means the user's home.
+    pub fn agent_directory(&self) -> &str {
+        &self.cache.agent_directory
+    }
+
+    pub fn set_agent_directory(&mut self, dir: &str) {
+        self.cache.agent_directory = dir.trim().to_string();
+    }
+
+    /// Working folders picked for one agent launcher, newest first.
+    pub fn agent_directories(&self, id: &str) -> &[String] {
+        self.cache
+            .agent_directories
+            .get(id)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// Remember `dir` as the agent's latest working folder: newest first, no
+    /// duplicates, and only the most recent [`AGENT_DIRECTORY_HISTORY`] kept so
+    /// the picker stays short.
+    pub fn record_agent_directory(&mut self, id: &str, dir: &str) {
+        let dir = dir.trim();
+        if dir.is_empty() {
+            return;
+        }
+        let list = self
+            .cache
+            .agent_directories
+            .entry(id.to_string())
+            .or_default();
+        list.retain(|entry| entry != dir);
+        list.insert(0, dir.to_string());
+        list.truncate(AGENT_DIRECTORY_HISTORY);
+    }
+
+    /// Every agent's recorded folders (agent id → newest-first folders). Used
+    /// by Settings › AI agents so the modal's records can be seen and managed
+    /// there too (#616 follow-up).
+    pub fn agent_folder_records(&self) -> Vec<(String, Vec<String>)> {
+        self.cache
+            .agent_directories
+            .iter()
+            .filter(|(_, dirs)| !dirs.is_empty())
+            .map(|(id, dirs)| (id.clone(), dirs.clone()))
+            .collect()
+    }
+
+    /// Drop one recorded folder for `id`; an empty list removes the agent's
+    /// record entirely.
+    pub fn remove_agent_directory(&mut self, id: &str, dir: &str) {
+        if let Some(list) = self.cache.agent_directories.get_mut(id) {
+            list.retain(|entry| entry != dir);
+            if list.is_empty() {
+                self.cache.agent_directories.remove(id);
+            }
+        }
+    }
+
+    /// Drop every recorded folder for `id`.
+    pub fn clear_agent_directories(&mut self, id: &str) {
+        self.cache.agent_directories.remove(id);
+    }
+
     /// Add a user-defined agent launcher (#427). Returns false (and adds
     /// nothing) when the name or command is blank.
     pub fn add_custom_agent(&mut self, name: &str, command: &str, directory: &str) -> bool {
@@ -1190,6 +1707,66 @@ impl ConfigStore {
 
     pub fn remove_custom_shell(&mut self, id: &str) {
         self.cache.custom_shells.retain(|shell| shell.id != id);
+    }
+
+    /// Edit a user-defined shell (#612). Same rules as adding one: false (and
+    /// nothing changed) for a blank name or program, or an unknown id.
+    pub fn update_custom_shell(
+        &mut self,
+        id: &str,
+        name: &str,
+        program: &str,
+        args: &str,
+        directory: &str,
+    ) -> bool {
+        let (name, program) = (name.trim(), program.trim().trim_matches('"'));
+        if name.is_empty() || program.is_empty() {
+            return false;
+        }
+        let Some(shell) = self.cache.custom_shells.iter_mut().find(|s| s.id == id) else {
+            return false;
+        };
+        shell.name = name.to_string();
+        shell.program = program.to_string();
+        shell.args = args.trim().to_string();
+        shell.directory = directory.trim().to_string();
+        true
+    }
+
+    /// Edit a user-defined agent (#612); false for a blank name or command, or
+    /// an unknown id.
+    pub fn update_custom_agent(&mut self, id: &str, name: &str, command: &str, directory: &str) -> bool {
+        let (name, command) = (name.trim(), command.trim());
+        if name.is_empty() || command.is_empty() {
+            return false;
+        }
+        let Some(agent) = self.cache.custom_agents.iter_mut().find(|a| a.id == id) else {
+            return false;
+        };
+        agent.name = name.to_string();
+        agent.command = command.to_string();
+        agent.directory = directory.trim().to_string();
+        true
+    }
+
+    /// The user's change to a built-in or detected launcher (#612), if any.
+    pub fn launcher_override(&self, id: &str) -> Option<&LauncherOverride> {
+        self.cache.launcher_overrides.get(id)
+    }
+
+    /// Store `change` for launcher `id`; an empty change restores the original.
+    pub fn set_launcher_override(&mut self, id: &str, change: LauncherOverride) {
+        if change.is_empty() {
+            self.cache.launcher_overrides.remove(id);
+        } else {
+            self.cache.launcher_overrides.insert(id.to_string(), change);
+        }
+    }
+
+    /// Forget every change to launchers whose id starts with `prefix`
+    /// (`system:` or `agent:`): Settings' "Re-scan & reset" (#612).
+    pub fn clear_launcher_overrides(&mut self, prefix: &str) {
+        self.cache.launcher_overrides.retain(|id, _| !id.starts_with(prefix));
     }
 
     pub fn quick_panel_open(&self) -> bool {
@@ -1484,17 +2061,55 @@ impl ConfigStore {
     pub fn set_mcp_allow_file_transfers(&mut self, enabled: bool) {
         self.cache.mcp_allow_file_transfers = enabled;
     }
+    pub fn mcp_allow_sudo(&self) -> bool {
+        self.cache.mcp_allow_sudo
+    }
+    pub fn set_mcp_allow_sudo(&mut self, enabled: bool) {
+        self.cache.mcp_allow_sudo = enabled;
+    }
+    pub fn mcp_audit_enabled(&self) -> bool {
+        !self.cache.mcp_audit_disabled
+    }
+    pub fn set_mcp_audit_enabled(&mut self, enabled: bool) {
+        self.cache.mcp_audit_disabled = !enabled;
+    }
+    /// Where automation operations are audited (#614): beside sessions.json,
+    /// so `--data-dir` / MEATSHELL_DATA_DIR profiles keep separate logs.
+    pub fn audit_log_path(&self) -> PathBuf {
+        self.path.with_file_name("mcp-audit.jsonl")
+    }
+    /// Background opacity shared by every page/window over a wallpaper. The
+    /// settings slider shows it as transparency (0 = wallpaper fully visible,
+    /// 1 = fully covered).
     pub fn wallpaper_overlay(&self) -> f32 {
-        let a = self.cache.wallpaper_overlay;
-        // Floor lowered 0.40 -> 0.30 so more see-through panels are reachable.
-        if a <= 0.0 {
-            DEFAULT_WALLPAPER_OVERLAY
-        } else {
-            a.clamp(0.30, 1.0)
-        }
+        self.cache.wallpaper_overlay.clamp(0.0, 1.0)
     }
     pub fn set_wallpaper_overlay(&mut self, v: f32) {
-        self.cache.wallpaper_overlay = v.clamp(0.30, 1.0);
+        self.cache.wallpaper_overlay = v.clamp(0.0, 1.0);
+    }
+    /// Panel opacity a wallpaper display mode starts from: transparency 20%
+    /// for "transparency", 60% for frosted glass.
+    pub fn wallpaper_mode_overlay(frost: bool) -> f32 {
+        1.0 - if frost {
+            FROSTED_MODE_WALLPAPER_TRANSPARENCY
+        } else {
+            TRANSPARENT_MODE_WALLPAPER_TRANSPARENCY
+        }
+    }
+    /// Panel layout: false = rounded floating cards with gaps (default),
+    /// true = square flush panels divided by 1px lines.
+    pub fn flat_panels(&self) -> bool {
+        self.cache.flat_panels
+    }
+    pub fn set_flat_panels(&mut self, flat: bool) {
+        self.cache.flat_panels = flat;
+    }
+    /// Keep dialogs, menus, dropdowns and editors opaque over a wallpaper.
+    pub fn opaque_popups(&self) -> bool {
+        self.cache.opaque_popups
+    }
+    pub fn set_opaque_popups(&mut self, on: bool) {
+        self.cache.opaque_popups = on;
     }
     /// Colour theme preset id; "" = the default MeatShell palette.
     pub fn color_theme(&self) -> &str {
@@ -1516,6 +2131,14 @@ impl ConfigStore {
     }
     pub fn set_immersive_colors(&mut self, on: bool) {
         self.cache.immersive_colors_disabled = !on;
+    }
+    /// Whether the wallpaper display mode is "frosted-glass" (default is
+    /// "transparency", which keeps the wallpaper sharp).
+    pub fn wallpaper_frost(&self) -> bool {
+        self.cache.wallpaper_display_mode == "frosted-glass"
+    }
+    pub fn set_wallpaper_frost(&mut self, on: bool) {
+        self.cache.wallpaper_display_mode = if on { "frosted-glass".into() } else { String::new() };
     }
     /// Terminal colour scheme id for dark (`dark == true`) or light mode;
     /// "" = the default MeatShell terminal colours.
@@ -1753,6 +2376,23 @@ impl ConfigStore {
         }
         out
     }
+    /// Recently opened connections, most recent first.
+    pub fn recent_connections(&self) -> Vec<crate::config::RecentConnection> {
+        crate::config::normalized_recent_connections(&self.cache.recent_connections)
+    }
+    /// Remember that session `id` was just opened.
+    pub fn record_connection(&mut self, id: &str) {
+        let mut list = self.recent_connections();
+        crate::config::record_recent_connection(&mut list, id, chrono::Utc::now().timestamp());
+        self.cache.recent_connections = list;
+    }
+    /// Forget one session from the recent list.
+    pub fn remove_recent_connection(&mut self, id: &str) {
+        self.cache.recent_connections.retain(|entry| entry.id != id);
+    }
+    pub fn clear_recent_connections(&mut self) {
+        self.cache.recent_connections.clear();
+    }
     pub fn sftp_dock(&self) -> String {
         let d = self.cache.sftp_dock.trim();
         if d.is_empty() {
@@ -1771,6 +2411,14 @@ impl ConfigStore {
     pub fn set_window_size(&mut self, w: f32, h: f32) {
         self.cache.window_width = w;
         self.cache.window_height = h;
+    }
+
+    pub fn auto_collapse_home(&self) -> bool {
+        self.cache.auto_collapse_home
+    }
+
+    pub fn set_auto_collapse_home(&mut self, v: bool) {
+        self.cache.auto_collapse_home = v;
     }
 
     /// Collapse the SFTP panel on startup (default false) (#78).
@@ -1879,6 +2527,14 @@ impl ConfigStore {
         self.cache.download_always_ask = ask;
     }
 
+    pub fn download_resume(&self) -> bool {
+        self.cache.download_resume
+    }
+
+    pub fn set_download_resume(&mut self, enabled: bool) {
+        self.cache.download_resume = enabled;
+    }
+
     // ── Session groups / folders (#41) ────────────────────────────────────
 
     /// Explicit groups (empty folders included). "default" is implicit.
@@ -1905,14 +2561,8 @@ impl ConfigStore {
             {
                 groups.push("default".to_string());
             }
-            groups.extend(self.cache.groups.iter().cloned());
-            groups.extend(
-                self.cache
-                    .sessions
-                    .iter()
-                    .filter(|session| !session.group.is_empty())
-                    .map(|session| session.group.clone()),
-            );
+            // Every displayed folder, implicit parents of nested ones included.
+            groups.extend(named_display_groups(&self.cache.groups, &self.cache.sessions, &[]));
             groups.sort();
             groups.dedup();
             self.cache.collapsed_session_groups = Some(groups);
@@ -1929,24 +2579,22 @@ impl ConfigStore {
 
     /// Whether a user group already exists, including groups inferred from
     /// sessions that were created before explicit group records were added.
+    ///
+    /// Nested paths (#590) are compared in canonical form, and a parent that
+    /// exists only because something is filed beneath it counts too.
     pub fn session_group_exists(&self, name: &str) -> bool {
-        let target = name.trim();
+        let target = normalize_group_path(name);
         if target.is_empty() {
             return false;
         }
-        self.cache
-            .groups
+        named_display_groups(&self.cache.groups, &self.cache.sessions, &[])
             .iter()
-            .any(|group| group.trim().eq_ignore_ascii_case(target))
-            || self.cache.sessions.iter().any(|session| {
-                !session.group.trim().is_empty()
-                    && session.group.trim().eq_ignore_ascii_case(target)
-            })
+            .any(|group| group.eq_ignore_ascii_case(&target))
     }
 
     /// Create an empty group. Ignores blank/reserved names and duplicates.
     pub fn add_group(&mut self, name: String) {
-        let n = name.trim().to_string();
+        let n = normalize_group_path(&name);
         if n.is_empty() || is_reserved_session_group(&n) || self.session_group_exists(&n) {
             return;
         }
@@ -1964,49 +2612,143 @@ impl ConfigStore {
         if is_reserved_session_group(name.trim()) {
             return;
         }
-        self.cache.groups.retain(|g| g != name);
+        // The whole subtree goes with it (#590): the UI only offers delete
+        // when no session is filed anywhere beneath the folder.
+        self.cache.groups.retain(|g| !group_in_subtree(g, name));
         if let Some(groups) = &mut self.cache.collapsed_session_groups {
-            groups.retain(|group| group != name);
+            groups.retain(|group| !group_in_subtree(group, name));
         }
+        self.cache
+            .session_group_colors
+            .retain(|group, _| !group_in_subtree(group, name));
+        self.cache
+            .session_group_order
+            .retain(|group| !group_in_subtree(group, name));
         for s in &mut self.cache.sessions {
-            if s.group == name {
+            if group_in_subtree(&s.group, name) {
                 s.group.clear();
             }
         }
     }
 
     /// Rename a group, moving its sessions along. No-op for reserved names.
+    ///
+    /// `new` is a full path, so a rename can also re-parent the folder; the
+    /// whole subtree moves with it — subfolders, sessions, open/closed state
+    /// and colours (#590). A folder cannot be moved into itself.
     pub fn rename_group(&mut self, old: &str, new: String) {
-        let n = new.trim().to_string();
+        let n = normalize_group_path(&new);
         if n.is_empty()
             || is_reserved_session_group(old.trim())
             || is_reserved_session_group(&n)
             || n == old
+            || group_in_subtree(&n, old)
             || (!n.eq_ignore_ascii_case(old) && self.session_group_exists(&n))
         {
             return;
         }
-        for g in &mut self.cache.groups {
-            if g == old {
-                *g = n.clone();
+        let remap = |path: &mut String| {
+            if group_in_subtree(path, old) {
+                *path = format!("{n}{}", &path[old.len()..]);
             }
+        };
+        for g in &mut self.cache.groups {
+            remap(g);
         }
         for s in &mut self.cache.sessions {
-            if s.group == old {
-                s.group = n.clone();
-            }
+            remap(&mut s.group);
         }
         if let Some(groups) = &mut self.cache.collapsed_session_groups {
             for group in groups.iter_mut() {
-                if group == old {
-                    *group = n.clone();
-                }
+                remap(group);
             }
             groups.sort();
             groups.dedup();
         }
+        for group in &mut self.cache.session_group_order {
+            remap(group);
+        }
+        // The folder keeps its colour under the new name (#561), and so does
+        // every subfolder.
+        let colors = std::mem::take(&mut self.cache.session_group_colors);
+        for (mut group, color) in colors {
+            remap(&mut group);
+            self.cache.session_group_colors.insert(group, color);
+        }
         self.cache.groups.sort();
         self.cache.groups.dedup();
+    }
+
+    /// Folders moved by hand, in display order (#654).
+    pub fn session_group_order(&self) -> &[String] {
+        &self.cache.session_group_order
+    }
+
+    /// Move a folder one place up (`dir < 0`) or down among the folders of the
+    /// same parent; its subfolders come along. Returns whether it moved.
+    pub fn move_session_group(&mut self, name: &str, dir: isize) -> bool {
+        let mut siblings = named_display_groups(
+            &self.cache.groups,
+            &self.cache.sessions,
+            &self.cache.session_group_order,
+        );
+        siblings.retain(|group| group_parent(group) == group_parent(name));
+        let Some(from) = siblings.iter().position(|group| group == name) else {
+            return false;
+        };
+        let to = if dir < 0 { from.checked_sub(1) } else { Some(from + 1) };
+        let Some(to) = to.filter(|&to| to < siblings.len()) else {
+            return false;
+        };
+        siblings.swap(from, to);
+        // Pin the whole level, so the neighbours keep the places they had.
+        self.cache
+            .session_group_order
+            .retain(|group| !siblings.contains(group));
+        self.cache.session_group_order.extend(siblings);
+        true
+    }
+
+    // ── Quick Connect label colours (#561) ────────────────────────────────
+
+    /// Folder colour by display group name ("default" = ungrouped).
+    pub fn session_group_colors(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.cache.session_group_colors
+    }
+
+    /// Set or clear (blank / invalid → clear) a folder's label colour.
+    pub fn set_session_group_color(&mut self, group: &str, color: &str) {
+        let group = group.trim();
+        if group.is_empty() {
+            return;
+        }
+        // Ungrouped sessions display under "default", whatever its casing.
+        let key = if group.eq_ignore_ascii_case("default") {
+            "default".to_string()
+        } else {
+            normalize_group_path(group)
+        };
+        match normalize_label_color(color) {
+            Some(color) => {
+                self.cache.session_group_colors.insert(key, color);
+            }
+            None => {
+                self.cache.session_group_colors.remove(&key);
+            }
+        }
+    }
+
+    /// Set or clear (blank / invalid → clear) a saved session's label colour.
+    /// Returns false when no saved session has that id.
+    pub fn set_session_color(&mut self, id: &str, color: &str) -> bool {
+        let color = normalize_label_color(color).unwrap_or_default();
+        match self.cache.sessions.iter_mut().find(|session| session.id == id) {
+            Some(session) => {
+                session.color = color;
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn save(&self) -> Result<()> {
@@ -2016,7 +2758,25 @@ impl ConfigStore {
         }
         // Build a disk copy where every non-empty password is encrypted.
         let mut disk = self.cache.clone();
+        for credential in &mut disk.credentials {
+            if !credential.password.is_empty() && !credential.password.is_local_ciphertext() {
+                let enc = Self::encrypt(&self.key, credential.password.as_str())?;
+                credential.password = Secret::new(enc);
+            }
+            if !credential.private_key_inline.is_empty()
+                && !credential.private_key_inline.is_local_ciphertext()
+            {
+                let enc = Self::encrypt(&self.key, credential.private_key_inline.as_str())?;
+                credential.private_key_inline = Secret::new(enc);
+            }
+        }
         for session in &mut disk.sessions {
+            // A linked session's secrets live in its credential (#526); keep
+            // only one copy on disk. Load fills them back in.
+            if !session.credential_id.is_empty() {
+                session.password = Secret::default();
+                session.private_key_inline = Secret::default();
+            }
             if !session.password.is_empty()
                 && !session.password.is_local_ciphertext()
             {
@@ -2172,6 +2932,9 @@ impl ConfigStore {
             }
             // `last_used` is machine-local noise — don't carry it across.
             s.last_used = None;
+            // Saved credentials stay on this machine (#526); the session
+            // already holds its own copy of the login, so it stands alone.
+            s.credential_id.clear();
         }
         Ok((serde_json::to_string_pretty(&out)?, out.sessions.len()))
     }
@@ -2227,6 +2990,224 @@ mod tests {
         let _ = std::fs::remove_file(&store.path);
     }
 
+
+    #[test]
+    fn wallpaper_modes_preset_the_transparency_slider() {
+        let mut store = temp_store();
+        // The slider shows round((1 - overlay) * 100) percent.
+        let shown = |overlay: f32| ((1.0 - overlay) * 100.0).round() as i32;
+        store.set_wallpaper_overlay(ConfigStore::wallpaper_mode_overlay(false));
+        assert_eq!(shown(store.wallpaper_overlay()), 20);
+        store.set_wallpaper_overlay(ConfigStore::wallpaper_mode_overlay(true));
+        assert_eq!(shown(store.wallpaper_overlay()), 60);
+    }
+
+    #[test]
+    fn issue_590_group_paths_normalize_and_relate() {
+        assert_eq!(normalize_group_path(" a / /b/ "), "a/b");
+        assert_eq!(normalize_group_path("///"), "");
+        assert_eq!(group_parent("a/b/c"), Some("a/b"));
+        assert_eq!(group_parent("a"), None);
+        assert_eq!(group_leaf("a/b/c"), "c");
+        assert_eq!(group_depth("a/b/c"), 2);
+        assert_eq!(group_ancestors("a/b/c").collect::<Vec<_>>(), ["a/b", "a"]);
+        assert!(group_in_subtree("a/b", "a"));
+        assert!(group_in_subtree("a", "a"));
+        assert!(!group_in_subtree("ab", "a"), "a sibling with a shared prefix is not a child");
+        assert!(is_reserved_session_group("System/x"));
+        assert!(!is_reserved_session_group("prod/system"));
+    }
+
+    #[test]
+    fn issue_590_display_groups_add_parents_in_tree_order() {
+        let mut s = sample_session("db");
+        s.group = "a/b".into();
+        let explicit = vec!["b".to_string(), "a-x".to_string(), "A/c/d".to_string()];
+        assert_eq!(
+            named_display_groups(&explicit, &[s], &[]),
+            ["A", "a", "a/b", "A/c", "A/c/d", "a-x", "b"]
+        );
+    }
+
+    #[test]
+    fn issue_590_rename_moves_the_whole_subtree() {
+        let mut store = temp_store();
+        store.cache = serde_json::from_str("{}").unwrap();
+        let mut s = sample_session("db");
+        s.group = "proj/dev".into();
+        store.cache.sessions.push(s);
+        store.cache.groups = vec!["proj".into(), "proj/test".into(), "projx".into()];
+        store.cache.collapsed_session_groups = Some(vec!["proj/test".into()]);
+        store.set_session_group_color("proj/dev", "#30a46c");
+
+        // Into its own subtree: refused.
+        store.rename_group("proj", "proj/inner".into());
+        assert_eq!(store.cache.sessions[0].group, "proj/dev");
+
+        store.rename_group("proj", " app ".into());
+        assert_eq!(store.cache.sessions[0].group, "app/dev");
+        assert_eq!(store.cache.groups, ["app", "app/test", "projx"]);
+        assert_eq!(store.collapsed_session_groups().unwrap(), ["app/test"]);
+        assert!(store.session_group_colors().contains_key("app/dev"));
+        assert!(store.session_group_exists("APP/DEV"));
+        // The implicit parent of a nested folder counts as existing.
+        store.cache.groups.clear();
+        assert!(store.session_group_exists("app"));
+    }
+
+    #[test]
+    fn issue_590_remove_takes_the_subtree_and_load_normalizes_paths() {
+        let mut store = temp_store();
+        store.cache = serde_json::from_str("{}").unwrap();
+        store.cache.groups = vec!["a".into(), "a/b".into(), "a/b/c".into(), "ab".into()];
+        store.set_session_group_color("a/b/c", "#3e63dd");
+        store.remove_group("a/b");
+        assert_eq!(store.cache.groups, ["a", "ab"]);
+        assert!(store.session_group_colors().is_empty());
+
+        let mut s = sample_session("web");
+        s.group = " prod / web ".into();
+        store.upsert(s);
+        assert_eq!(store.cache.sessions[0].group, "prod/web");
+
+        let mut cfg = ConfigFile {
+            groups: vec![" x / y ".into(), "x/y".into()],
+            collapsed_session_groups: Some(vec!["x /y".into()]),
+            ..ConfigFile::default()
+        };
+        assert!(normalize_session_group_paths(&mut cfg));
+        assert_eq!(cfg.groups, ["x/y"]);
+        assert_eq!(cfg.collapsed_session_groups.unwrap(), ["x/y"]);
+    }
+
+    #[test]
+    fn issue_654_folders_move_among_their_siblings_and_keep_the_order() {
+        let mut store = temp_store();
+        store.cache = serde_json::from_str("{}").unwrap();
+        store.cache.groups = ["a", "b", "b/x", "b/y", "b/z", "c"].map(String::from).to_vec();
+        let shown = |store: &ConfigStore| {
+            named_display_groups(store.groups(), store.sessions(), store.session_group_order())
+        };
+
+        assert!(store.move_session_group("b/z", -1));
+        assert_eq!(shown(&store), ["a", "b", "b/x", "b/z", "b/y", "c"]);
+        // A folder takes its subfolders along, and never leaves its parent.
+        assert!(store.move_session_group("b", -1));
+        assert_eq!(shown(&store), ["b", "b/x", "b/z", "b/y", "a", "c"]);
+        assert!(!store.move_session_group("b", -1));
+        assert!(!store.move_session_group("b/y", 1));
+        assert!(!store.move_session_group("missing", 1));
+
+        // New folders go last; a rename keeps its place, a delete frees it.
+        store.add_group("b/a".into());
+        store.rename_group("b", "q".into());
+        assert_eq!(shown(&store), ["q", "q/x", "q/z", "q/y", "q/a", "a", "c"]);
+        store.remove_group("q");
+        assert_eq!(store.session_group_order(), ["a", "c"]);
+    }
+
+    #[test]
+    fn issue_647_invisible_folder_names_are_dropped() {
+        assert_eq!(normalize_group_path("\u{200b}"), "");
+        assert_eq!(normalize_group_path("\u{feff} \u{200c}"), "");
+        assert_eq!(normalize_group_path(" 公司\u{200b} "), "公司");
+        assert_eq!(normalize_group_path("a\u{200b}/ b "), "a/b");
+    }
+
+    #[test]
+    fn issue_590_reorder_skips_folders_inside_collapsed_parents() {
+        let mut store = temp_store();
+        store.cache = serde_json::from_str("{}").unwrap();
+        let mut top = sample_session("top");
+        top.group = "a".into();
+        let mut hidden = sample_session("hidden");
+        hidden.group = "b/inner".into();
+        let mut open = sample_session("open");
+        open.group = "c".into();
+        let top_id = top.id.clone();
+        store.cache.sessions = vec![top, hidden, open];
+        // "b" is closed, so "b/inner" is hidden even though it is open itself.
+        store.cache.collapsed_session_groups = Some(vec!["b".into()]);
+        assert!(store.reorder_session(&top_id, 1));
+        let moved = store.cache.sessions.iter().find(|s| s.id == top_id).unwrap();
+        assert_eq!(moved.group, "c");
+    }
+
+    #[test]
+    fn issue_561_label_colors_normalize_and_reject_junk() {
+        assert_eq!(normalize_label_color("#E5484D").as_deref(), Some("#e5484d"));
+        assert_eq!(normalize_label_color("  #abc ").as_deref(), Some("#aabbcc"));
+        assert_eq!(normalize_label_color(""), None);
+        assert_eq!(normalize_label_color("e5484d"), None);
+        assert_eq!(normalize_label_color("#e5484"), None);
+        assert_eq!(normalize_label_color("#gggggg"), None);
+        assert_eq!(normalize_label_color("red"), None);
+    }
+
+    #[test]
+    fn issue_561_session_and_group_colors_persist_and_follow_renames() {
+        let mut store = temp_store();
+        store.cache = serde_json::from_str("{}").unwrap();
+        let mut session = sample_session("web");
+        session.group = "prod".into();
+        let id = session.id.clone();
+        store.cache.sessions.push(session);
+        store.cache.groups.push("prod".into());
+
+        assert!(store.set_session_color(&id, "#3E63DD"));
+        assert!(!store.set_session_color("missing", "#3e63dd"));
+        store.set_session_group_color("prod", "#30a46c");
+        store.set_session_group_color("Default", "#e5484d");
+        store.set_session_group_color("bogus", "not-a-colour");
+        assert_eq!(store.cache.sessions[0].color, "#3e63dd");
+        assert_eq!(store.session_group_colors().get("prod").map(String::as_str), Some("#30a46c"));
+        assert_eq!(store.session_group_colors().get("default").map(String::as_str), Some("#e5484d"));
+        assert!(!store.session_group_colors().contains_key("bogus"));
+
+        store.save().unwrap();
+        let disk: ConfigFile =
+            serde_json::from_str(&std::fs::read_to_string(&store.path).unwrap()).unwrap();
+        assert_eq!(disk.sessions[0].color, "#3e63dd");
+        assert_eq!(disk.session_group_colors.len(), 2);
+
+        // A rename carries the colour; deleting the folder drops it.
+        store.rename_group("prod", "production".into());
+        assert!(!store.session_group_colors().contains_key("prod"));
+        assert_eq!(
+            store.session_group_colors().get("production").map(String::as_str),
+            Some("#30a46c")
+        );
+        store.remove_group("production");
+        assert!(!store.session_group_colors().contains_key("production"));
+
+        // Clearing: blank removes the colour, and an uncoloured session writes
+        // no `color` key at all, so old configs stay byte-for-byte stable.
+        assert!(store.set_session_color(&id, ""));
+        store.set_session_group_color("default", "");
+        assert!(store.session_group_colors().is_empty());
+        let json = serde_json::to_string(&store.cache).unwrap();
+        assert!(!json.contains("\"color\""));
+        assert!(!json.contains("session_group_colors"));
+        let _ = std::fs::remove_file(&store.path);
+    }
+
+    #[test]
+    fn prompt_hint_defaults_enabled_and_persists_opt_out() {
+        let mut store = temp_store();
+        store.cache = serde_json::from_str("{}").unwrap();
+        assert!(store.prompt_hint_enabled());
+        store.set_prompt_hint_enabled(false);
+        store.save().unwrap();
+        let disk: ConfigFile =
+            serde_json::from_str(&std::fs::read_to_string(&store.path).unwrap()).unwrap();
+        assert!(disk.prompt_hint_disabled);
+        store.set_prompt_hint_enabled(true);
+        store.save().unwrap();
+        let disk: ConfigFile =
+            serde_json::from_str(&std::fs::read_to_string(&store.path).unwrap()).unwrap();
+        assert!(!disk.prompt_hint_disabled);
+        let _ = std::fs::remove_file(&store.path);
+    }
 
     #[test]
     fn terminal_cursor_style_defaults_and_validates() {
@@ -2734,12 +3715,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// The folder picker's history: per agent, newest first, no duplicates,
+    /// bounded, and written to disk for the next launch.
+    #[test]
+    fn agent_folders_are_remembered_per_agent_and_persisted() {
+        let mut store = temp_store();
+        store.cache = serde_json::from_str("{}").unwrap();
+        assert!(store.agent_directories("agent:claude").is_empty());
+
+        store.record_agent_directory("agent:claude", "/w/one");
+        store.record_agent_directory("agent:claude", "/w/two");
+        // Picking an old folder again moves it to the front, no duplicate.
+        store.record_agent_directory("agent:claude", "/w/one");
+        assert_eq!(
+            store.agent_directories("agent:claude").to_vec(),
+            vec!["/w/one", "/w/two"]
+        );
+        // Other agents keep their own list; blank folders are ignored.
+        store.record_agent_directory("agent:codex", "/w/three");
+        store.record_agent_directory("agent:codex", "   ");
+        assert_eq!(
+            store.agent_directories("agent:codex").to_vec(),
+            vec!["/w/three"]
+        );
+        assert_eq!(store.agent_directories("agent:claude").len(), 2);
+
+        // Only the most recent few are kept, so the picker stays short.
+        for i in 0..12 {
+            store.record_agent_directory("agent:claude", &format!("/w/{i}"));
+        }
+        let kept = store.agent_directories("agent:claude").to_vec();
+        assert_eq!(kept.len(), 8);
+        assert_eq!(kept[0], "/w/11");
+        assert_eq!(kept[7], "/w/4");
+
+        store.save().unwrap();
+        let raw = std::fs::read_to_string(&store.path).unwrap();
+        let disk: ConfigFile = serde_json::from_str(&raw).unwrap();
+        assert_eq!(disk.agent_directories["agent:claude"], kept);
+        assert_eq!(
+            disk.agent_directories["agent:codex"],
+            vec!["/w/three".to_string()]
+        );
+
+        // Settings lists the same records and can prune them; removing the
+        // last folder drops the agent's entry.
+        let records = store.agent_folder_records();
+        assert_eq!(records.len(), 2);
+        store.remove_agent_directory("agent:claude", "/w/11");
+        assert_eq!(store.agent_directories("agent:claude").len(), 7);
+        store.remove_agent_directory("agent:codex", "/w/three");
+        assert!(store.agent_directories("agent:codex").is_empty());
+        assert_eq!(store.agent_folder_records().len(), 1);
+        store.clear_agent_directories("agent:claude");
+        assert!(store.agent_folder_records().is_empty());
+
+        let _ = std::fs::remove_file(&store.path);
+    }
+
     #[test]
     fn wallpaper_defaults_to_ms_but_keeps_explicit_choice() {
         // Fresh install (no file).
         let fresh = fresh_config();
         assert_eq!(fresh.wallpaper, "builtin:ms");
-        assert!((fresh.wallpaper_overlay - 0.85).abs() < f32::EPSILON);
+        assert!((fresh.wallpaper_overlay - DEFAULT_WALLPAPER_OVERLAY).abs() < f32::EPSILON);
         // User upgrading from before the feature: JSON without the key.
         let cfg: ConfigFile = serde_json::from_str("{}").unwrap();
         assert_eq!(cfg.wallpaper, "builtin:tech");
@@ -2760,22 +3799,27 @@ mod tests {
     }
 
     #[test]
-    fn wallpaper_transparency_default_migrates_without_overwriting_custom_value() {
+    fn wallpaper_transparency_absorbs_the_backdrop_slider() {
+        // Any pre-rev-4 config ends up on the single shared background opacity:
+        // the old backdrop-layer value when there was one, the current default
+        // otherwise, so the wallpaper keeps looking the way it did.
         let mut old_default = ConfigFile {
             wallpaper_overlay: PREVIOUS_DEFAULT_WALLPAPER_OVERLAY,
             defaults_rev: 2,
             ..ConfigFile::default()
         };
         assert!(migrate_defaults(&mut old_default));
-        assert!((old_default.wallpaper_overlay - 0.85).abs() < f32::EPSILON);
+        assert!((old_default.wallpaper_overlay - DEFAULT_WALLPAPER_OVERLAY).abs() < f32::EPSILON);
 
-        let mut custom = ConfigFile {
+        let mut with_backdrop = ConfigFile {
             wallpaper_overlay: 0.70,
-            defaults_rev: 2,
+            wallpaper_gap_dim: Some(0.2),
+            defaults_rev: 3,
             ..ConfigFile::default()
         };
-        assert!(migrate_defaults(&mut custom));
-        assert!((custom.wallpaper_overlay - 0.70).abs() < f32::EPSILON);
+        assert!(migrate_defaults(&mut with_backdrop));
+        assert!((with_backdrop.wallpaper_overlay - 0.2).abs() < f32::EPSILON);
+        assert!(with_backdrop.wallpaper_gap_dim.is_none());
     }
 
     #[test]
@@ -2847,6 +3891,115 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&store.path);
+    }
+
+    fn credential_fixture(store: &mut ConfigStore) -> (String, String, String) {
+        let credential = Credential {
+            name: "lab".into(),
+            user: "deploy".into(),
+            password: Secret::new("shared-secret"),
+            ..Credential::new_empty()
+        };
+        let id = credential.id.clone();
+        assert!(store.upsert_credential(credential));
+        let mut ids = Vec::new();
+        for host in ["10.0.0.1", "10.0.0.2"] {
+            let session = Session {
+                host: host.into(),
+                credential_id: id.clone(),
+                ..Session::new_empty()
+            };
+            ids.push(session.id.clone());
+            store.upsert(session);
+        }
+        (id, ids[0].clone(), ids[1].clone())
+    }
+
+    /// Read `store`'s file back the way `load` does.
+    fn reload(store: &ConfigStore) -> ConfigFile {
+        let raw = std::fs::read_to_string(&store.path).unwrap();
+        let mut cfg: ConfigFile = serde_json::from_str(&raw).unwrap();
+        ConfigStore::decrypt_local_secrets(&store.key, &mut cfg);
+        ConfigStore::apply_all_credentials(&mut cfg);
+        cfg
+    }
+
+    #[test]
+    fn issue_526_linked_sessions_share_one_encrypted_copy_of_the_login() {
+        let mut store = temp_store();
+        let (_, a, _) = credential_fixture(&mut store);
+        assert_eq!(store.get(&a).unwrap().user, "deploy");
+        assert_eq!(store.get(&a).unwrap().password.as_str(), "shared-secret");
+
+        store.save().unwrap();
+        let raw = std::fs::read_to_string(&store.path).unwrap();
+        assert!(!raw.contains("shared-secret"));
+        let disk: ConfigFile = serde_json::from_str(&raw).unwrap();
+        assert!(disk.credentials[0].password.as_str().starts_with(ConfigStore::ENC_PREFIX));
+        assert!(disk.sessions.iter().all(|s| s.password.is_empty()));
+
+        let loaded = reload(&store);
+        assert!(loaded
+            .sessions
+            .iter()
+            .all(|s| s.user == "deploy" && s.password.as_str() == "shared-secret"));
+        let _ = std::fs::remove_file(&store.path);
+    }
+
+    #[test]
+    fn issue_526_editing_a_credential_updates_every_session_using_it() {
+        let mut store = temp_store();
+        let (id, a, b) = credential_fixture(&mut store);
+        let mut own = Session::new_empty();
+        own.password = Secret::new("own-secret");
+        let own_id = own.id.clone();
+        store.upsert(own);
+
+        let mut rotated = store.credential(&id).unwrap().clone();
+        rotated.password = Secret::new("rotated");
+        rotated.user = "ops".into();
+        assert!(store.upsert_credential(rotated));
+        for session in [&a, &b] {
+            let session = store.get(session).unwrap();
+            assert_eq!((session.user.as_str(), session.password.as_str()), ("ops", "rotated"));
+        }
+        assert_eq!(store.get(&own_id).unwrap().password.as_str(), "own-secret");
+        assert_eq!(store.credential_usage(&id), 2);
+    }
+
+    #[test]
+    fn issue_526_deleting_a_credential_leaves_sessions_with_their_own_copy() {
+        let mut store = temp_store();
+        let (id, a, _) = credential_fixture(&mut store);
+        store.remove_credential(&id);
+        let session = store.get(&a).unwrap();
+        assert!(session.credential_id.is_empty());
+        assert_eq!(session.password.as_str(), "shared-secret");
+
+        store.save().unwrap();
+        let loaded = reload(&store);
+        assert!(loaded.credentials.is_empty());
+        assert!(loaded.sessions.iter().all(|s| s.password.as_str() == "shared-secret"));
+        let _ = std::fs::remove_file(&store.path);
+    }
+
+    #[test]
+    fn issue_526_export_is_self_contained_and_import_never_links() {
+        let mut a = temp_store();
+        credential_fixture(&mut a);
+        let (export, count) = a.export_json().unwrap();
+        assert_eq!(count, 2);
+        assert!(!export.contains("credential_id"));
+        assert!(!export.contains("shared-secret"));
+
+        let mut b = temp_store();
+        assert_eq!(b.import_json(&export).unwrap(), (2, 0));
+        assert!(b.credentials().is_empty());
+        assert!(b
+            .sessions()
+            .iter()
+            .all(|s| s.credential_id.is_empty() && s.password.as_str() == "shared-secret"));
+        let _ = std::fs::remove_file(&b.path);
     }
 
     #[test]
@@ -3051,6 +4204,154 @@ mod log_path_tests {
     }
 }
 
+#[cfg(test)]
+mod exe_link_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ms-link-{tag}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_executable_resolves_to_its_installation() {
+        let install = temp_dir("install");
+        let bin = temp_dir("bin");
+        let exe = install.join("meatshell");
+        fs::write(&exe, b"").unwrap();
+        let link = bin.join("meatshell");
+        std::os::unix::fs::symlink(&exe, &link).unwrap();
+
+        let real = resolve_exe_link(&link).unwrap();
+        assert_eq!(real, exe.canonicalize().unwrap());
+        assert_eq!(real.parent().unwrap().join("config"), install.canonicalize().unwrap().join("config"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_resolution_keeps_the_plain_drive_form() {
+        let dir = temp_dir("plain");
+        let exe = dir.join("meatshell.exe");
+        fs::write(&exe, b"").unwrap();
+        let real = resolve_exe_link(&exe).unwrap();
+        assert!(!real.to_string_lossy().starts_with(r"\\?\"), "{}", real.display());
+        assert!(real.ends_with("meatshell.exe"));
+    }
+
+    #[test]
+    fn a_missing_executable_is_not_resolved() {
+        assert!(resolve_exe_link(&temp_dir("gone").join("no-such-exe")).is_none());
+    }
+
+    #[test]
+    fn detects_a_profile_folder_on_path() {
+        let bin = temp_dir("onpath");
+        let other = temp_dir("offpath");
+        let path = std::env::join_paths([other.clone(), bin.clone()]).unwrap();
+        assert!(path_list_contains(&path, &bin));
+        let only_other = std::env::join_paths([other.clone()]).unwrap();
+        assert!(!path_list_contains(&only_other, &bin));
+        assert!(!path_list_contains(std::ffi::OsStr::new(""), &bin));
+    }
+}
+
+#[cfg(test)]
+mod app_bundle_tests {
+    use super::*;
+
+    #[test]
+    fn recognises_the_executable_of_a_macos_bundle() {
+        let exe = Path::new("/Applications/meatshell.app/Contents/MacOS/meatshell");
+        assert_eq!(app_bundle_of(exe), Some(Path::new("/Applications/meatshell.app")));
+    }
+
+    #[test]
+    fn plain_and_lookalike_folders_are_not_bundles() {
+        for exe in [
+            "/opt/meatshell/meatshell",
+            "/Users/me/meatshell/MacOS/meatshell",
+            "/Users/me/Contents/MacOS/meatshell",
+            "/Users/me/meatshell.app/meatshell",
+            "/Users/me/meatshell.app/Contents/meatshell",
+        ] {
+            assert_eq!(app_bundle_of(Path::new(exe)), None, "{exe}");
+        }
+    }
+
+    #[test]
+    fn detects_paths_inside_a_bundle() {
+        assert!(is_inside_app_bundle(Path::new("/Applications/meatshell.app/Contents/MacOS/config")));
+        assert!(!is_inside_app_bundle(Path::new(
+            "/Users/me/Library/Application Support/dev.meatshell.meatshell"
+        )));
+        assert!(!is_inside_app_bundle(Path::new("/Users/me/notes.app.d/config")));
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ms-bundle-{tag}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_profile(dir: &Path, session: &str) {
+        let cfg = ConfigFile {
+            sessions: vec![Session {
+                name: session.into(),
+                host: "192.168.100.2".into(),
+                port: 22,
+                user: "root".into(),
+                ..Session::new_empty()
+            }],
+            ..ConfigFile::default()
+        };
+        fs::write(dir.join("sessions.json"), serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        fs::write(dir.join("secret.key"), [7u8; 32]).unwrap();
+    }
+
+    #[test]
+    fn moves_a_bundle_profile_into_an_empty_user_dir() {
+        let bundle = temp_dir("src");
+        let user = temp_dir("dst").join("dev.meatshell.meatshell");
+        write_profile(&bundle, "from bundle");
+        fs::write(bundle.join("known_hosts"), "a ssh-ed25519 AAA\n").unwrap();
+
+        migrate_from_app_bundle(&bundle, &user);
+
+        assert!(sessions_file_has_connections(&user.join("sessions.json")));
+        assert_eq!(fs::read(user.join("secret.key")).unwrap(), [7u8; 32]);
+        assert_eq!(fs::read_to_string(user.join("known_hosts")).unwrap(), "a ssh-ed25519 AAA\n");
+        assert!(bundle.join("sessions.json").exists(), "the bundle copy is left alone");
+    }
+
+    #[test]
+    fn keeps_existing_user_sessions_and_merges_missing_known_hosts() {
+        let bundle = temp_dir("src");
+        let user = temp_dir("dst");
+        write_profile(&bundle, "from bundle");
+        write_profile(&user, "already here");
+        fs::write(user.join("known_hosts"), "a ssh-ed25519 AAA").unwrap();
+        fs::write(bundle.join("known_hosts"), "a ssh-ed25519 AAA\nb ssh-ed25519 BBB\n\n").unwrap();
+
+        migrate_from_app_bundle(&bundle, &user);
+
+        let raw = fs::read_to_string(user.join("sessions.json")).unwrap();
+        assert!(raw.contains("already here") && !raw.contains("from bundle"));
+        assert_eq!(
+            fs::read_to_string(user.join("known_hosts")).unwrap(),
+            "a ssh-ed25519 AAA\nb ssh-ed25519 BBB\n"
+        );
+    }
+
+    #[test]
+    fn a_missing_bundle_config_changes_nothing() {
+        let user = temp_dir("dst").join("profile");
+        migrate_from_app_bundle(&user.with_file_name("no-such-config"), &user);
+        assert!(!user.exists());
+    }
+}
+
 
 /// Explicit profile selection must happen before logging resolves its paths.
 /// CLI overrides the environment, then a managed installation's sidecar.
@@ -3067,7 +4368,8 @@ pub fn configure_profile(args: &mut Vec<String>) -> Result<()> {
         selected = std::env::var_os("MEATSHELL_DATA_DIR").map(PathBuf::from);
     }
     if selected.is_none() {
-        let exe = std::env::current_exe()?;
+        // Beside the real installation, not beside a symlink to it (#588).
+        let exe = installed_exe().context("cannot locate the executable")?;
         let marker = exe.parent().context("executable has no parent")?.join("data-dir.txt");
         match fs::read_to_string(&marker) {
             Ok(path) => selected = Some(PathBuf::from(path.trim())),

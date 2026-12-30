@@ -23,6 +23,8 @@ pub(super) fn apply_saved_appearance(ctx: &WinCtx) {
     {
         let is_dark = theme_pref_is_dark(&store.borrow());
         window.set_dark_mode(is_dark);
+        // Keep the settings page's three-way choice (#646) on the stored value.
+        window.set_theme_pref(store.borrow().theme_pref().into());
     }
     // On macOS, app shortcuts use Cmd (⌘) so physical Ctrl stays free for the
     // shell (#158); on Windows/Linux they stay Ctrl-based.
@@ -60,6 +62,8 @@ pub(super) fn apply_saved_appearance(ctx: &WinCtx) {
         window.set_mcp_use_saved_credentials(s.mcp_use_saved_credentials());
         window.set_mcp_allow_commands(s.mcp_allow_commands());
         window.set_mcp_allow_file_transfers(s.mcp_allow_file_transfers());
+        window.set_mcp_allow_sudo(s.mcp_allow_sudo());
+        window.set_mcp_audit_enabled(s.mcp_audit_enabled());
         // Settings › MCP: client config with this executable's real path.
         let (command, args) = crate::mcp::client_launch();
         window.set_mcp_config_json(crate::mcp::client_config_json(&command, &args).into());
@@ -67,12 +71,14 @@ pub(super) fn apply_saved_appearance(ctx: &WinCtx) {
 
     {
         let store = store.clone();
-        window.on_set_mcp_permissions(move |enabled, credentials, commands, files| {
+        window.on_set_mcp_permissions(move |enabled, credentials, commands, files, sudo, audit| {
             let mut settings = store.borrow_mut();
             settings.set_mcp_enabled(enabled);
             settings.set_mcp_use_saved_credentials(credentials);
             settings.set_mcp_allow_commands(commands);
             settings.set_mcp_allow_file_transfers(files);
+            settings.set_mcp_allow_sudo(sudo);
+            settings.set_mcp_audit_enabled(audit);
             let _ = settings.save();
         });
     }
@@ -113,7 +119,7 @@ pub(super) fn apply_saved_appearance(ctx: &WinCtx) {
         &all_quick_group_names(&store.borrow()),
     ));
     window.set_command_history(history_model(&store.borrow()));
-    set_history_view(&window, &store.borrow(), ""); // #101, #419
+    set_history_view(&window, &store.borrow(), "", false); // #101, #419
 }
 
 /// Interface toggles: SFTP follows cd, command bar, download prompt, paste and zen settings.
@@ -154,6 +160,45 @@ pub(super) fn wire_interface_toggles(
         });
     }
 
+    // Settings → SFTP → External editor (#553): the program "Edit with
+    // external editor" starts; empty = the OS default app.
+    sync_external_editor(&window, &store.borrow());
+    {
+        let store = store.clone();
+        let registry = registry.clone();
+        window.on_set_external_editor(move |program, args| {
+            let mut s = store.borrow_mut();
+            s.set_external_editor(&program, &args);
+            let _ = s.save();
+            drop(s);
+            registry.broadcast_config_changed();
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let store = store.clone();
+        let registry = registry.clone();
+        window.on_pick_external_editor(move || {
+            let mut dialog = super::DialogOwner::of_weak(&weak).file();
+            if cfg!(windows) {
+                dialog = dialog.add_filter("Programs", &["exe", "cmd", "bat", "com"]);
+            }
+            let Some(file) = dialog.pick_file() else {
+                return;
+            };
+            let Some(w) = weak.upgrade() else {
+                return;
+            };
+            let program = file.to_string_lossy().to_string();
+            w.set_external_editor(program.clone().into());
+            let mut s = store.borrow_mut();
+            s.set_external_editor(&program, &w.get_external_editor_args());
+            let _ = s.save();
+            drop(s);
+            registry.broadcast_config_changed();
+        });
+    }
+
     // Toolbar toggle: hide/show the quick-command bar (persisted globally).
     window.set_cmd_bar_hidden(store.borrow().cmd_bar_hidden());
     {
@@ -171,8 +216,26 @@ pub(super) fn wire_interface_toggles(
     // Interface setting: always ask where to save on download (#87). Read live
     // by the download handler from the window property, so just set + persist.
     window.set_download_always_ask(store.borrow().download_always_ask());
+    window.set_download_resume(store.borrow().download_resume());
     window.set_paste_confirm_enabled(store.borrow().paste_confirm_enabled());
     window.set_right_click_copy(store.borrow().right_click_copy());
+    window.set_osc52_clipboard(store.borrow().osc52_clipboard_enabled());
+    OSC52_CLIPBOARD_ENABLED.store(
+        store.borrow().osc52_clipboard_enabled(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    {
+        let store = store.clone();
+        let registry = registry.clone();
+        window.on_set_osc52_clipboard(move |enabled| {
+            OSC52_CLIPBOARD_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+            let mut store = store.borrow_mut();
+            store.set_osc52_clipboard_enabled(enabled);
+            let _ = store.save();
+            drop(store);
+            registry.broadcast_config_changed();
+        });
+    }
     {
         let store = store.clone();
         let registry = registry.clone();
@@ -185,12 +248,38 @@ pub(super) fn wire_interface_toggles(
         });
     }
     window.set_extra_paste_shortcuts_enabled(store.borrow().extra_paste_shortcuts_enabled());
+    window.set_prompt_hint_enabled(store.borrow().prompt_hint_enabled());
+    {
+        let store = store.clone();
+        let registry = registry.clone();
+        let weak = window.as_weak();
+        window.on_set_prompt_hint_enabled(move |enabled| {
+            let mut store = store.borrow_mut();
+            store.set_prompt_hint_enabled(enabled);
+            let _ = store.save();
+            drop(store);
+            if !enabled {
+                if let Some(w) = weak.upgrade() {
+                    super::terminal_ui::clear_all_hints(&w);
+                }
+            }
+            registry.broadcast_config_changed();
+        });
+    }
     window.set_zen_mode(store.borrow().zen_mode());
     {
         let store = store.clone();
         window.on_set_download_always_ask(move |ask| {
             let mut s = store.borrow_mut();
             s.set_download_always_ask(ask);
+            let _ = s.save();
+        });
+    }
+    {
+        let store = store.clone();
+        window.on_set_download_resume(move |enabled| {
+            let mut s = store.borrow_mut();
+            s.set_download_resume(enabled);
             let _ = s.save();
         });
     }
@@ -201,6 +290,13 @@ pub(super) fn sync_ssh_keepalive(window: &AppWindow, store: &ConfigStore) {
     window.set_ssh_keepalive_enabled(store.ssh_keepalive_enabled());
     window.set_ssh_keepalive_interval(store.ssh_keepalive_interval() as i32);
     window.set_ssh_keepalive_max(store.ssh_keepalive_max() as i32);
+}
+
+/// Show the saved external editor (#553) in Settings → SFTP.
+pub(super) fn sync_external_editor(window: &AppWindow, store: &ConfigStore) {
+    let (program, args) = store.external_editor();
+    window.set_external_editor(program.into());
+    window.set_external_editor_args(args.into());
 }
 
 /// Session logging settings (#265).
@@ -346,6 +442,9 @@ pub(super) fn wire_layout_prefs(ctx: &WinCtx) {
         store,
         handles,
         window,
+        proc_win,
+        sys_win,
+        editor_win,
         pending_window_size_restore,
         ..
     } = ctx;
@@ -380,6 +479,7 @@ pub(super) fn wire_layout_prefs(ctx: &WinCtx) {
         }
         window.set_collapse_sidebar_default(collapse_sidebar);
         window.set_collapse_sftp_default(collapse_sftp);
+        window.set_auto_collapse_home(s.auto_collapse_home());
         // Restore the persisted panel docking layout (#dock).
         window.set_sidebar_width(s.sidebar_width());
         window.set_sidebar_height(s.sidebar_height());
@@ -418,6 +518,8 @@ pub(super) fn wire_layout_prefs(ctx: &WinCtx) {
         window.set_welcome_collapsed(welcome_collapsed);
         window.set_sidebar_collapsed(sidebar_collapsed);
         window.set_wallpaper_overlay(s.wallpaper_overlay());
+        window.set_flat_panels(s.flat_panels());
+        window.set_opaque_popups(s.opaque_popups());
         window.set_update_check_enabled(s.update_check_enabled()); // #184
         if collapse_sftp {
             window.set_sftp_collapsed(true);
@@ -516,11 +618,70 @@ pub(super) fn wire_layout_prefs(ctx: &WinCtx) {
         });
     }
     {
+        let weak = window.as_weak();
         let store = store.clone();
+        let (proc, sys, editor) = (proc_win.as_weak(), sys_win.as_weak(), editor_win.as_weak());
         window.on_persist_wallpaper_overlay(move |v| {
-            let mut s = store.borrow_mut();
-            s.set_wallpaper_overlay(v);
-            let _ = s.save();
+            {
+                let mut s = store.borrow_mut();
+                s.set_wallpaper_overlay(v);
+                let _ = s.save();
+            }
+            // The main window already has the new value through its two-way
+            // binding; mirror it into the detached windows so every page and
+            // window follows the one transparency setting.
+            if let Some(w) = weak.upgrade() {
+                if let Some(p) = proc.upgrade() {
+                    super::resource_ui::sync_proc_theme(&w, &p);
+                }
+                if let Some(s) = sys.upgrade() {
+                    super::resource_ui::sync_system_info_theme(&w, &s);
+                }
+                if let Some(e) = editor.upgrade() {
+                    super::resource_ui::sync_editor_theme(&w, &e);
+                }
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let store = store.clone();
+        window.on_set_flat_panels(move |flat: bool| {
+            {
+                let mut s = store.borrow_mut();
+                s.set_flat_panels(flat);
+                let _ = s.save();
+            }
+            if let Some(w) = weak.upgrade() {
+                w.set_flat_panels(flat);
+                // The central card's insets are computed in Rust; recompute them
+                // for the new gap (the panels themselves re-layout in Slint).
+                w.invoke_dock_layout_changed();
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let store = store.clone();
+        let (proc, sys, editor) = (proc_win.as_weak(), sys_win.as_weak(), editor_win.as_weak());
+        window.on_persist_opaque_popups(move |on| {
+            {
+                let mut s = store.borrow_mut();
+                s.set_opaque_popups(on);
+                let _ = s.save();
+            }
+            if let Some(w) = weak.upgrade() {
+                w.set_opaque_popups(on);
+                if let Some(p) = proc.upgrade() {
+                    p.set_opaque_popups(on);
+                }
+                if let Some(s) = sys.upgrade() {
+                    s.set_opaque_popups(on);
+                }
+                if let Some(e) = editor.upgrade() {
+                    e.set_opaque_popups(on);
+                }
+            }
         });
     }
     {
@@ -528,6 +689,15 @@ pub(super) fn wire_layout_prefs(ctx: &WinCtx) {
         window.on_set_collapse_sftp_default(move |v| {
             let mut s = store.borrow_mut();
             s.set_collapse_sftp_default(v);
+            let _ = s.save();
+        });
+    }
+
+    {
+        let store = store.clone();
+        window.on_set_auto_collapse_home(move |v| {
+            let mut s = store.borrow_mut();
+            s.set_auto_collapse_home(v);
             let _ = s.save();
         });
     }

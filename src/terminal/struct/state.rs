@@ -35,6 +35,16 @@ pub(crate) struct TermBuffer {
     /// forwarded to the PTY instead of starting a local drag-selection, so
     /// btop/htop/mc can be operated with the mouse (#terminal-mouse).
     pub(crate) mouse_tracked: bool,
+    /// DECSET ?1004: the program asked to be told when the terminal gains or
+    /// loses focus (vim, tmux, neovim focus events). Tracked here because the
+    /// vt100 crate does not expose this private mode.
+    pub(crate) focus_reporting: bool,
+    /// XTMODKEYS modifyOtherKeys (`CSI > 4 ; n m`): 0 off, 1/2 on. When on, the
+    /// program asked for xterm's extended modified-key sequences, so Alt+arrow
+    /// and friends go out in the CSI form instead of readline meta chords.
+    pub(crate) modify_other_keys: u8,
+    /// Key sequences the session's announced `TERM` advertises in terminfo.
+    pub(crate) key_caps: Arc<crate::terminal::key_caps::KeyCaps>,
     pub(crate) history: VecDeque<HistLine>,
     pub(crate) prev: Vec<Line>,
     pub(crate) view_offset: usize,
@@ -46,6 +56,9 @@ pub(crate) struct TermBuffer {
     pub(crate) displayed_text: Vec<String>,
     pub(crate) csi_state: CsiState,
     pub(crate) csi_pending: Vec<u8>,
+    /// Text a remote program asked to put on the clipboard with OSC 52
+    /// (#605), waiting for the output pump to apply it. Last write wins.
+    pub(crate) osc52_clipboard: Option<String>,
     pub(crate) raw: VecDeque<u8>,
     /// Plain-text transcript of this tab's output, when session logging is
     /// on for it (#265). Dropping the buffer (tab close) closes the file.

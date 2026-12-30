@@ -1,3 +1,4 @@
+mod partial;
 #[path = "impls/elevation.rs"]
 mod elevation;
 #[path = "impls/sftp.rs"]
@@ -7,6 +8,6 @@ mod transfer;
 
 pub(crate) use sftp::*;
 pub(crate) use transfer::{
-    DownloadConflict, DragTransfer, ExportEntry, SftpCommand, SftpHandle, SftpHandles,
+    DownloadConflict, DragTransfer, ExportEntry, OpenWith, SftpCommand, SftpHandle, SftpHandles,
     SftpLastCwd, UploadConflict,
 };

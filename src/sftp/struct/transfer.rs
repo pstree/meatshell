@@ -14,6 +14,13 @@ use tokio::task::JoinHandle;
 pub enum SftpCommand {
     /// List the contents of a remote directory.
     ListDir(String),
+    /// List only the folder names of a directory for path completion. Unlike
+    /// `ListDir` this does not navigate the panel, change its status or touch
+    /// the directory tree.
+    PeekDir(String),
+    /// List a directory for the command bar's path picker (#251): folders and
+    /// files, in display order, without touching the SFTP panel or its tree.
+    PeekEntries(String),
     /// Fill owner/group names after the initial listing is already visible.
     EnrichEntries { path: String, entries: Vec<crate::ssh::RemoteEntry> },
     /// Refresh button: re-list the directory *and* re-sync the whole expanded
@@ -28,6 +35,7 @@ pub enum SftpCommand {
         remote: String,
         local_dir: String,
         conflict: DownloadConflict,
+        resume: bool,
     },
     /// Download entries straight into one local directory (the dual-pane view):
     /// files are written one after another under their own names — no remote
@@ -36,6 +44,7 @@ pub enum SftpCommand {
         remotes: Vec<String>,
         local_dir: String,
         conflict: DownloadConflict,
+        resume: bool,
     },
     /// Multi-select download (#100): tar the named entries under `remote_dir`
     /// into one archive on the remote, download it, then delete the temp.
@@ -65,12 +74,33 @@ pub enum SftpCommand {
         target: UnboundedSender<SftpCommand>,
         target_dir: String,
     },
+    /// Copy remote entries into another folder of the *same* session (#611):
+    /// a paste of remote paths that were copied in this session. Going through
+    /// the same staging + upload path as `CopyTo` means folders work too, and
+    /// `KeepBoth` makes a paste next to the original a duplicate (`a (1).txt`)
+    /// instead of an overwrite.
+    CopyWithin {
+        remotes: Vec<String>,
+        target_dir: String,
+    },
+    /// Move remote entries into a folder of the same session (#611): a row
+    /// dragged onto a folder. `rename` is the move primitive; a destination
+    /// that already exists is refused rather than overwritten, because SFTP
+    /// servers disagree on whether `rename` may clobber.
+    MoveInto {
+        paths: Vec<String>,
+        dir: String,
+    },
     /// Delete a remote file (falls back to removing an empty directory).
     Delete(String),
     /// Download a file to a temp dir and open it with the OS default app
     /// ("Open/Edit externally", #81). When `edit` is set, watch the temp copy
-    /// and re-upload on every change.
-    OpenTemp { remote: String, edit: bool },
+    /// and re-upload on every change. `with` = which program opens it (#553).
+    OpenTemp {
+        remote: String,
+        edit: bool,
+        with: OpenWith,
+    },
     /// Rename / move a remote file or directory (#69).
     Rename { from: String, to: String },
     /// Change a remote path's permission bits (POSIX mode, e.g. 0o755) (#69).
@@ -104,6 +134,15 @@ pub enum SftpCommand {
     /// Drag-out finished (Explorer released the data): report the drag's
     /// final state in the Transfers panel.
     FinishDragTransfer(Arc<DragTransfer>),
+    /// Pasted clipboard content (#605): write `bytes` as `name` into the
+    /// owner-only paste folder under the remote home and reply with its
+    /// absolute path, so the terminal can paste that path (Claude Code,
+    /// Codex and similar agents attach an image given its path).
+    PutPaste {
+        name: String,
+        bytes: Vec<u8>,
+        reply: std::sync::mpsc::Sender<Result<String, String>>,
+    },
     /// Gracefully shut down the SFTP worker.
     Close,
 }
@@ -164,6 +203,19 @@ impl DragTransfer {
             report: Default::default(),
         }
     }
+}
+
+/// Which program "Open / Edit externally" uses (#553).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenWith {
+    /// Viewing: the OS default app. Editing: the editor from Settings › SFTP,
+    /// else the OS default app.
+    Default,
+    /// A program picked for this file only.
+    Program(String),
+    /// Windows: ask with the system "Open with" dialog for the downloaded
+    /// copy, which lists the apps registered for its extension.
+    Choose,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

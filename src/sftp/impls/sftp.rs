@@ -18,37 +18,52 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use anyhow::{anyhow, Context, Result};
-use async_trait::async_trait;
 use futures::stream::{FuturesUnordered, StreamExt};
 use russh::client::{self, Handler};
 use russh::keys::key::PrivateKeyWithHashAlg;
+use russh::keys::PublicKeyOrCertificate;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{RawSftpSession, SftpSession};
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
-use ssh_key::{HashAlg, PublicKey};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::config::{AuthMethod, Session};
-use crate::i18n::t;
+use crate::i18n::{is_en, t};
 use crate::ssh::{format_mtime, format_size, RemoteEntry, RemoteTreeNode, SessionEvent};
 
 use super::elevation::Elevation;
 use super::transfer::{
-    numbered_name, DownloadConflict, DragReport, SftpCommand, SftpHandle, UploadConflict,
+    numbered_name, DownloadConflict, DragReport, OpenWith, SftpCommand, SftpHandle, UploadConflict,
 };
 
 impl SftpHandle {
     pub fn list_dir(&self, path: String) {
         let _ = self.commands.send(SftpCommand::ListDir(path));
     }
+    /// Path completion: folders in `path`, without navigating the panel.
+    pub fn peek_dir(&self, path: String) {
+        let _ = self.commands.send(SftpCommand::PeekDir(path));
+    }
+    /// Command-bar path picker: every entry in `path`, without navigating the
+    /// panel (#251).
+    pub fn peek_entries(&self, path: String) {
+        let _ = self.commands.send(SftpCommand::PeekEntries(path));
+    }
     pub fn refresh_dir(&self, path: String) {
         let _ = self.commands.send(SftpCommand::RefreshDir(path));
     }
-    pub fn download(&self, remote: String, local_dir: String, conflict: DownloadConflict) {
+    pub fn download(
+        &self,
+        remote: String,
+        local_dir: String,
+        conflict: DownloadConflict,
+        resume: bool,
+    ) {
         let _ = self.commands.send(SftpCommand::Download {
             remote,
             local_dir,
             conflict,
+            resume,
         });
     }
     pub fn download_archive(&self, remote_dir: String, names: Vec<String>, local_dir: String) {
@@ -64,11 +79,13 @@ impl SftpHandle {
         remotes: Vec<String>,
         local_dir: String,
         conflict: DownloadConflict,
+        resume: bool,
     ) {
         let _ = self.commands.send(SftpCommand::DownloadInto {
             remotes,
             local_dir,
             conflict,
+            resume,
         });
     }
     pub fn cancel_transfer(&self, id: String) {
@@ -94,6 +111,17 @@ impl SftpHandle {
             target_dir,
         });
     }
+    /// Paste remote entries back into this session's `target_dir` (#611).
+    pub fn copy_within(&self, remotes: Vec<String>, target_dir: String) {
+        let _ = self.commands.send(SftpCommand::CopyWithin {
+            remotes,
+            target_dir,
+        });
+    }
+    /// Move remote entries into `dir` — a remote row dropped on a folder (#611).
+    pub fn move_into(&self, paths: Vec<String>, dir: String) {
+        let _ = self.commands.send(SftpCommand::MoveInto { paths, dir });
+    }
     pub fn toggle_tree_node(&self, path: String) {
         let _ = self.commands.send(SftpCommand::ToggleTreeNode(path));
     }
@@ -101,7 +129,12 @@ impl SftpHandle {
         let _ = self.commands.send(SftpCommand::Delete(path));
     }
     pub fn open_temp(&self, remote: String, edit: bool) {
-        let _ = self.commands.send(SftpCommand::OpenTemp { remote, edit });
+        let _ = self.commands.send(SftpCommand::OpenTemp { remote, edit, with: OpenWith::Default });
+    }
+    /// Open / edit with a program picked for this file only, or (Windows)
+    /// chosen in the system "Open with" dialog (#553).
+    pub fn open_temp_with(&self, remote: String, edit: bool, with: OpenWith) {
+        let _ = self.commands.send(SftpCommand::OpenTemp { remote, edit, with });
     }
     pub fn rename(&self, from: String, to: String) {
         let _ = self.commands.send(SftpCommand::Rename { from, to });
@@ -301,6 +334,7 @@ async fn run_sftp(
         preferred: russh::Preferred {
             kex: std::borrow::Cow::Borrowed(crate::ssh::COMPAT_KEX),
             cipher: std::borrow::Cow::Borrowed(crate::ssh::COMPAT_CIPHER),
+            mac: std::borrow::Cow::Borrowed(crate::ssh::COMPAT_MAC),
             ..russh::Preferred::DEFAULT
         },
         ..<_>::default()
@@ -374,7 +408,8 @@ async fn run_sftp(
                 ),
                 handle.authenticate_password(&user, password.as_str()),
             )
-            .await?;
+            .await?
+            .success();
             if !ok {
                 // Match the shell session's fallback: russh can hang if a second
                 // auth method is attempted on the same failed handle, so reconnect
@@ -436,10 +471,8 @@ async fn run_sftp(
             // shell but fails SFTP with "the key is encrypted" (#133).
             let pass = password.as_str();
             let keypair = crate::ssh::load_session_private_key(&session, pass)?;
-            // RSA keys need an explicit SHA-2 hash; other key types don't.
-            let hash = keypair.algorithm().is_rsa().then_some(HashAlg::Sha256);
-            let key_with_hash = PrivateKeyWithHashAlg::new(Arc::new(keypair), hash)
-                .context("invalid private key")?;
+            let hash = crate::ssh::rsa_hash(&handle, keypair.algorithm().is_rsa()).await;
+            let key_with_hash = PrivateKeyWithHashAlg::new(Arc::new(keypair), hash);
             crate::ssh::network_stage(
                 &format!(
                     "SFTP public-key authentication at {}:{}",
@@ -448,7 +481,10 @@ async fn run_sftp(
                 handle.authenticate_publickey(&user, key_with_hash),
             )
             .await?
+            .success()
         }
+        // Its own connection, so the agent signs (and may ask) again (#528).
+        AuthMethod::Agent => crate::ssh::agent_auth(&mut handle, &user, &session, &events).await?,
     };
 
     if !authed {
@@ -490,7 +526,8 @@ async fn run_sftp(
     // Share the session + connection so transfers can run on their own task,
     // leaving the command loop free to list/switch directories meanwhile (#116-2).
     let sftp = std::sync::Arc::new(sftp);
-    let handle = std::sync::Arc::new(SftpLink { handle, elevation });
+    let source = format!("{}\0{}\0{}\0{}", session.id, addr, user, elevation.label());
+    let handle = std::sync::Arc::new(SftpLink::new(handle, elevation, source));
 
     // Owner/group names live for the whole SFTP connection so every listing
     // after the first can paint names without another `getent` round-trip.
@@ -629,6 +666,35 @@ async fn run_sftp(
                 }
             }
 
+            // Path completion: folder names only. No navigation, status line or
+            // tree round-trip — the panel must stay exactly where it is.
+            SftpCommand::PeekDir(path) => {
+                let names = match list_dir_impl(&sftp, &path).await {
+                    Ok(entries) => entries
+                        .into_iter()
+                        .filter(|entry| entry.is_dir)
+                        .map(|entry| entry.name)
+                        .collect(),
+                    Err(_) => Vec::new(),
+                };
+                let _ = events.send(SessionEvent::SftpDirPeek { path, names });
+            }
+
+            // Command-bar path picker (#251): the whole folder, sorted the way
+            // the picker shows it — folders first, then by name.
+            SftpCommand::PeekEntries(path) => {
+                let mut entries = match list_dir_impl(&sftp, &path).await {
+                    Ok(entries) => entries,
+                    Err(_) => Vec::new(),
+                };
+                entries.sort_by(|a, b| {
+                    b.is_dir
+                        .cmp(&a.is_dir)
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                });
+                let _ = events.send(SessionEvent::SftpPickerEntries { path, entries });
+            }
+
             SftpCommand::RefreshDir(path) => {
                 // File panel — same as ListDir.
                 let _ = events.send(SessionEvent::SftpStatus(format!(
@@ -680,6 +746,7 @@ async fn run_sftp(
                 remote,
                 local_dir,
                 conflict,
+                resume,
             } => {
                 // Run on its own task so the command loop stays free to list /
                 // switch directories during the transfer (#116-2).
@@ -724,13 +791,21 @@ async fn run_sftp(
                             t("下载文件夹", "Downloading folder"),
                             dirname
                         )));
-                        match download_dir(&sftp, &handle, &remote, &local_dir, &events).await {
-                            Ok(_) => {
-                                let _ = events.send(SessionEvent::SftpStatus(format!(
-                                    "{}: {}",
-                                    t("下载完成", "Downloaded"),
-                                    dirname
-                                )));
+                        match download_dir(
+                            &sftp,
+                            &handle,
+                            &remote,
+                            &local_dir,
+                            &events,
+                            &cancels_done,
+                            resume,
+                        )
+                        .await
+                        {
+                            Ok(outcome) => {
+                                let _ = events.send(SessionEvent::SftpStatus(
+                                    batch_status_text(&outcome, &dirname, false),
+                                ));
                             }
                             Err(e) => {
                                 let _ = events.send(SessionEvent::SftpStatus(format!(
@@ -765,6 +840,8 @@ async fn run_sftp(
                             &id,
                             &events,
                             &cancel,
+                            false,
+                            resume,
                         )
                         .await
                         {
@@ -812,83 +889,85 @@ async fn run_sftp(
                 remotes,
                 local_dir,
                 conflict,
+                resume,
             } => {
-                // Dual-pane "← 下载": write every selected entry into the local
-                // folder the pane is showing, one after another (no remote tar —
-                // the user expects plain files, not an archive).
+                // Dual-pane "← 下载": pre-enumerate every selected entry (folders
+                // expand into per-file jobs), reveal the whole queue in the
+                // transfer panel, then run the jobs concurrently through the
+                // shared batch scheduler (no remote tar — the user expects plain
+                // files, not an archive).
                 let sftp = sftp.clone();
                 let handle = handle.clone();
                 let events = events.clone();
                 let cancels_done = cancels.clone();
                 transfers.spawn(async move {
-                    let total = remotes.len();
-                    let mut ok = 0usize;
-                    let mut failed = 0usize;
+                    let mut jobs = Vec::new();
+                    // Entries whose metadata/listing failed before a job existed.
+                    let mut enumerate_failed = 0usize;
                     for remote in &remotes {
-                        let id = Uuid::new_v4().to_string();
-                        let cancel = Arc::new(AtomicBool::new(false));
-                        cancels_done
-                            .lock()
-                            .unwrap()
-                            .insert(id.clone(), cancel.clone());
-                        let name = base_name(remote);
-                        let _ = events.send(SessionEvent::SftpStatus(format!(
-                            "{} {}...",
-                            t("下载", "Downloading"),
-                            name
-                        )));
-                        match download_one_into(
-                            &sftp, &handle, remote, &local_dir, conflict, &events, &cancel, &id,
-                        )
-                        .await
-                        {
-                            Ok(true) => {
-                                ok += 1;
-                                let _ = events.send(SessionEvent::SftpStatus(format!(
-                                    "{}: {}",
-                                    t("下载完成", "Downloaded"),
-                                    name
-                                )));
-                            }
-                            Ok(false) => {
-                                let _ = events.send(SessionEvent::SftpStatus(format!(
-                                    "{}: {}",
-                                    t("已取消", "Cancelled"),
-                                    name
-                                )));
-                            }
-                            Err(e) => {
-                                failed += 1;
-                                emit_transfer(
-                                    &events,
-                                    &id,
-                                    &name,
-                                    false,
-                                    0,
-                                    0,
-                                    2,
-                                    &e.to_string(),
-                                );
+                        let is_dir = sftp
+                            .metadata(remote)
+                            .await
+                            .ok()
+                            .map(|m| (m.permissions.unwrap_or(0) & 0o170_000) == 0o040_000)
+                            .unwrap_or(false);
+                        if is_dir {
+                            let root_name = sanitize_filename(&base_name(remote));
+                            let root_local =
+                                format!("{}/{}", local_dir.trim_end_matches('/'), root_name);
+                            if let Err(e) =
+                                collect_download_jobs(&sftp, remote, &root_local, &mut jobs).await
+                            {
+                                enumerate_failed += 1;
                                 let _ = events.send(SessionEvent::SftpStatus(format!(
                                     "{}: {e}",
                                     t("下载失败", "Download failed")
                                 )));
                             }
-                        }
-                        cancels_done.lock().unwrap().remove(&id);
-                    }
-                    if total > 1 {
-                        let _ = events.send(SessionEvent::SftpStatus(if failed == 0 {
-                            format!("{}: {} {}", t("下载完成", "Downloaded"), ok, t("项", "items"))
                         } else {
-                            format!(
-                                "{}: {}/{} {}",
-                                t("下载失败", "Download failed"),
-                                failed,
-                                total,
-                                t("项", "items")
-                            )
-                        }));
+                            // The server controls the name, so sanitize it before
+                            // it becomes a local path (#26). Resolve KeepBoth
+                            // names during enumeration so concurrent jobs can't
+                            // race for the same `(n)` filename.
+                            let filename = sanitize_filename(&base_name(remote));
+                            let requested = download_target_path(remote, &local_dir);
+                            let local_path = match conflict {
+                                DownloadConflict::Replace => requested,
+                                DownloadConflict::KeepBoth => {
+                                    available_download_path(&requested)
+                                }
+                            };
+                            jobs.push(TransferJob {
+                                id: Uuid::new_v4().to_string(),
+                                display_name: filename,
+                                cancel: Arc::new(AtomicBool::new(false)),
+                                source: TransferSource::Download {
+                                    remote: remote.clone(),
+                                    local: local_path.to_string_lossy().into_owned(),
+                                },
+                            });
+                        }
+                    }
+                    let single_name = if remotes.len() == 1 {
+                        sanitize_filename(&base_name(&remotes[0]))
+                    } else {
+                        String::new()
+                    };
+                    let mut outcome = run_transfer_batch(
+                        jobs,
+                        &cancels_done,
+                        &events,
+                        &handle,
+                        BatchKind::Download { resume },
+                    )
+                    .await;
+                    outcome.failed += enumerate_failed;
+                    if outcome.total() > 0 {
+                        let _ = events.send(SessionEvent::SftpStatus(batch_status_text(
+                            &outcome,
+                            &single_name,
+                            false,
+                        )));
                     }
                     // Let the local pane pick up the new files.
                     let _ = events.send(SessionEvent::LocalFilesChanged {
@@ -959,7 +1038,7 @@ async fn run_sftp(
                         if st != 0 {
                             return Err(anyhow!(t("远端 tar 打包失败", "remote tar failed")));
                         }
-                        download_impl(&handle, &tmp, &local_path, &arc_name, &id, &events, &cancel)
+                        download_impl(&handle, &tmp, &local_path, &arc_name, &id, &events, &cancel, false, false)
                             .await
                     }
                     .await;
@@ -1076,6 +1155,7 @@ async fn run_sftp(
                             &remote_dir,
                             &remote_name,
                             &events,
+                            &cancels_done,
                         )
                         .await;
                         if let Ok(entries) = list_dir_impl(&sftp, &remote_dir).await {
@@ -1090,11 +1170,10 @@ async fn run_sftp(
                             .await;
                         }
                         match res {
-                            Ok(_) => {
+                            Ok(outcome) => {
                                 let _ = events.send(SessionEvent::SftpStatus(format!(
-                                    "{}: {}{}",
-                                    t("上传完成", "Uploaded"),
-                                    remote_name,
+                                    "{}{}",
+                                    batch_status_text(&outcome, &remote_name, true),
                                     if existed {
                                         t("（已覆盖）", " (overwritten)")
                                     } else {
@@ -1149,6 +1228,7 @@ async fn run_sftp(
                             &id,
                             &events,
                             &cancel,
+                            false,
                         )
                         .await
                         {
@@ -1231,7 +1311,7 @@ async fn run_sftp(
                     let id = Uuid::new_v4().to_string();
                     let no_cancel = Arc::new(AtomicBool::new(false));
                     let result = upload_pipelined(
-                        &handle, &local, &remote, &filename, &id, &events, &no_cancel,
+                        &handle, &local, &remote, &filename, &id, &events, &no_cancel, false,
                     )
                     .await;
                     match result {
@@ -1272,6 +1352,7 @@ async fn run_sftp(
                 let sftp = sftp.clone();
                 let handle = handle.clone();
                 let events = events.clone();
+                let cancels_done = cancels.clone();
                 transfers.spawn(async move {
                     let label = format!("{} {}", remotes.len(), t("项", "items"));
                     let _ = events.send(SessionEvent::SftpStatus(format!(
@@ -1280,7 +1361,15 @@ async fn run_sftp(
                         label
                     )));
                     for remote in remotes {
-                        match stage_remote_for_copy(&sftp, &handle, &remote, &events).await {
+                        match stage_remote_for_copy(
+                            &sftp,
+                            &handle,
+                            &remote,
+                            &events,
+                            &cancels_done,
+                        )
+                        .await
+                        {
                             Ok((local, cleanup_root)) => {
                                 let _ = target.send(SftpCommand::Upload {
                                     local,
@@ -1300,6 +1389,131 @@ async fn run_sftp(
                         }
                     }
                 });
+            }
+
+            SftpCommand::CopyWithin {
+                remotes,
+                target_dir,
+            } => {
+                // Paste of remote entries into the same session (#611). Shares
+                // CopyTo's staging so folders travel as folders; KeepBoth makes a
+                // paste next to the original a duplicate instead of an overwrite.
+                let sftp = sftp.clone();
+                let handle = handle.clone();
+                let events = events.clone();
+                let cancels_done = cancels.clone();
+                let commands = self_tx.clone();
+                transfers.spawn(async move {
+                    let _ = events.send(SessionEvent::SftpStatus(format!(
+                        "{} {} {}...",
+                        t("复制", "Copying"),
+                        remotes.len(),
+                        t("项", "items")
+                    )));
+                    for remote in remotes {
+                        match stage_remote_for_copy(
+                            &sftp,
+                            &handle,
+                            &remote,
+                            &events,
+                            &cancels_done,
+                        )
+                        .await
+                        {
+                            Ok((local, cleanup_root)) => {
+                                let _ = commands.send(SftpCommand::Upload {
+                                    local,
+                                    remote_dir: target_dir.clone(),
+                                    cleanup_after: Some(cleanup_root),
+                                    conflict: UploadConflict::KeepBoth,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = events.send(SessionEvent::SftpStatus(format!(
+                                    "{}: {e}",
+                                    t("复制失败", "Copy failed")
+                                )));
+                            }
+                        }
+                    }
+                });
+            }
+
+            SftpCommand::MoveInto { paths, dir } => {
+                // A remote row dropped on a folder (#611). `rename` is the move
+                // primitive; a name already taken at the destination is refused
+                // instead of overwritten, because SFTP servers disagree on
+                // whether `rename` may clobber (OpenSSH fails, others replace).
+                let dir = {
+                    let trimmed = dir.trim_end_matches('/');
+                    if trimmed.is_empty() {
+                        "/".to_string()
+                    } else {
+                        trimmed.to_string()
+                    }
+                };
+                let _ = events.send(SessionEvent::SftpStatus(format!(
+                    "{} {} {}...",
+                    t("移动", "Moving"),
+                    paths.len(),
+                    t("项", "items")
+                )));
+                let mut moved = 0usize;
+                let mut failed: Vec<String> = Vec::new();
+                let mut refresh: Option<String> = None;
+                for path in &paths {
+                    let Some(dest) = move_destination(path, &dir) else {
+                        // Already there, or dropped on itself / its own child.
+                        continue;
+                    };
+                    let name = base_name(path);
+                    if sftp.metadata(&dest).await.is_ok() {
+                        failed.push(format!("{name} ({})", t("目标已存在", "already exists")));
+                        continue;
+                    }
+                    match sftp.rename(path, &dest).await {
+                        Ok(_) => {
+                            moved += 1;
+                            refresh.get_or_insert_with(|| parent_dir(path));
+                            // Same tree hygiene as delete (#189): a moved folder
+                            // takes its cached descendants along, so they are
+                            // dropped here and re-listed under the new parent.
+                            let prefix = format!("{}/", path.trim_end_matches('/'));
+                            tree_dirs.retain(|p, _| p != path && !p.starts_with(&prefix));
+                            tree_expanded.retain(|p| p != path && !p.starts_with(&prefix));
+                        }
+                        Err(e) => failed.push(format!("{name} ({e})")),
+                    }
+                }
+                if moved > 0 {
+                    let mut parents: Vec<String> = paths.iter().map(|p| parent_dir(p)).collect();
+                    parents.push(dir.clone());
+                    parents.sort();
+                    parents.dedup();
+                    for p in &parents {
+                        sync_tree_dir(&sftp, p, &mut tree_dirs).await;
+                    }
+                    emit_tree(&tree_dirs, &tree_expanded, &events);
+                }
+                if let Some(refresh) = refresh {
+                    if let Ok(entries) = list_dir_impl(&sftp, &refresh).await {
+                        publish_dir_entries(
+                            &handle,
+                            &owner_cache,
+                            &names_ready_rx,
+                            &events,
+                            refresh,
+                            entries,
+                        )
+                        .await;
+                    }
+                }
+                let done = format!("{} {} {}", t("已移动", "Moved"), moved, t("项", "items"));
+                let _ = events.send(SessionEvent::SftpStatus(if failed.is_empty() {
+                    done
+                } else {
+                    format!("{done}: {}", failed.join("; "))
+                }));
             }
 
             SftpCommand::Delete(path) => {
@@ -1479,7 +1693,7 @@ async fn run_sftp(
                 }
             }
 
-            SftpCommand::OpenTemp { remote, edit } => {
+            SftpCommand::OpenTemp { remote, edit, with } => {
                 // Sanitize the remote-controlled name before it becomes a local
                 // file path that we later hand to the OS "open" call.
                 let filename = sanitize_filename(&base_name(&remote));
@@ -1499,23 +1713,62 @@ async fn run_sftp(
                 let xid = Uuid::new_v4().to_string();
                 let no_cancel = Arc::new(AtomicBool::new(false));
                 match download_impl(
-                    &handle, &remote, &local_str, &filename, &xid, &events, &no_cancel,
+                    &handle, &remote, &local_str, &filename, &xid, &events, &no_cancel, false, false,
                 )
                 .await
                 {
                     Ok(_) => {
-                        open_with_os(&local_str);
-                        let _ = events.send(SessionEvent::SftpStatus(format!(
-                            "{}: {}",
-                            if edit {
-                                t("已打开编辑", "Opened for editing")
-                            } else {
-                                t("已打开", "Opened")
-                            },
-                            filename
-                        )));
-                        if edit {
-                            spawn_edit_watcher(self_tx.clone(), local_str, remote.clone());
+                        // A program picked in the menu wins; otherwise viewing
+                        // uses the OS default app and editing the editor chosen
+                        // in Settings › SFTP when set (#553).
+                        let launched = match &with {
+                            OpenWith::Program(program) => launch_editor(program, "", &local_str)
+                                .map(|_| true)
+                                .map_err(|error| format!("{program}: {error}")),
+                            OpenWith::Choose => choose_and_open(local_str.clone()).await,
+                            OpenWith::Default if edit => edit_with_editor(&local_str).map(|_| true),
+                            OpenWith::Default => {
+                                open_with_os(&local_str);
+                                Ok(true)
+                            }
+                        };
+                        match launched {
+                            // Cancelled in the "Open with" dialog: nothing opened.
+                            Ok(false) => {
+                                let _ = events.send(SessionEvent::SftpStatus(format!(
+                                    "{}: {}",
+                                    t("已取消打开", "Open cancelled"),
+                                    filename
+                                )));
+                                let _ = tokio::fs::remove_file(&local_str).await;
+                            }
+                            Ok(true) => {
+                                let _ = events.send(SessionEvent::SftpStatus(format!(
+                                    "{}: {}",
+                                    if edit {
+                                        t("已打开编辑", "Opened for editing")
+                                    } else {
+                                        t("已打开", "Opened")
+                                    },
+                                    filename
+                                )));
+                                if edit {
+                                    spawn_edit_watcher(self_tx.clone(), local_str, remote.clone());
+                                }
+                            }
+                            Err(error) => {
+                                let _ = events.send(SessionEvent::SftpStatus(format!(
+                                    "{}: {error}",
+                                    if with != OpenWith::Default {
+                                        t("无法启动所选程序", "Couldn't start the chosen program")
+                                    } else {
+                                        t(
+                                            "无法启动外部编辑器（请在 设置 › SFTP 中检查）",
+                                            "Couldn't start the external editor (check Settings › SFTP)",
+                                        )
+                                    }
+                                )));
+                            }
                         }
                     }
                     Err(e) => {
@@ -1588,6 +1841,18 @@ async fn run_sftp(
                         )));
                     }
                 }
+            }
+            // Clipboard image / file paste into the terminal (#605). Own task,
+            // so a large file never stalls the panel.
+            SftpCommand::PutPaste { name, bytes, reply } => {
+                let sftp = sftp.clone();
+                let home = home.clone();
+                transfers.spawn(async move {
+                    let result = put_paste(&sftp, &home, &name, &bytes)
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = reply.send(result);
+                });
             }
             // Drag-out to the OS file manager (#504). Both run on their own
             // task so the panel keeps listing while Explorer copies.
@@ -1799,6 +2064,12 @@ async fn stream_file_impl(
     const CHUNK: usize = 32 * 1024;
     const MAX_INFLIGHT: usize = 32;
 
+    // Drag-out files share the per-connection channel budget too (#554). The
+    // drag has one Transfers row for all its files, so queueing stays silent.
+    let Some(_slot) = wait_for_slot(&handle.transfer_slots, &progress.cancel, || {}, || {}).await
+    else {
+        return Err(anyhow!("{}", t("已取消", "Cancelled")));
+    };
     let stream = handle
         .elevation
         .open_stream(&handle.handle)
@@ -2004,6 +2275,65 @@ async fn read_text_guarded(
     validate_editor_text(bytes).map_err(editor_rejection_message)
 }
 
+/// Remote folder for pasted clipboard content (#605), under the home so it
+/// stays private: screenshots can hold anything, and /tmp is shared.
+pub(crate) fn paste_dir(home: &str) -> String {
+    format!("{}/.cache/meatshell/paste", home.trim_end_matches('/'))
+}
+
+/// Pastes older than this are removed when the next one arrives.
+const PASTE_KEEP_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Write one pasted file into the paste folder (0700) as `name` (0600) and
+/// return its absolute path.
+async fn put_paste(sftp: &SftpSession, home: &str, name: &str, bytes: &[u8]) -> Result<String> {
+    use tokio::io::AsyncWriteExt;
+    if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
+        anyhow::bail!("invalid paste name {name}");
+    }
+    let dir = paste_dir(home);
+    let home = home.trim_end_matches('/');
+    for folder in [format!("{home}/.cache"), format!("{home}/.cache/meatshell"), dir.clone()] {
+        // Already existing is the normal case; a real failure shows up below.
+        let _ = sftp.create_dir(&folder).await;
+    }
+    let _ = sftp.set_metadata(&dir, chmod_attributes(0o700)).await;
+    prune_old_pastes(sftp, &dir).await;
+
+    let path = format!("{dir}/{name}");
+    let mut file = sftp
+        .create(&path)
+        .await
+        .with_context(|| format!("create {path}"))?;
+    // Owner-only before any content lands in it.
+    let _ = sftp.set_metadata(&path, chmod_attributes(0o600)).await;
+    file.write_all(bytes).await.context("write pasted file")?;
+    file.flush().await.context("flush pasted file")?;
+    let _ = file.shutdown().await;
+    Ok(path)
+}
+
+/// Remove pastes past `PASTE_KEEP_SECS`; only files this feature names.
+async fn prune_old_pastes(sftp: &SftpSession, dir: &str) {
+    let Ok(entries) = sftp.read_dir(dir).await else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for entry in entries {
+        let name = entry.file_name();
+        if !name.starts_with("paste-") {
+            continue;
+        }
+        let modified = entry.metadata().mtime.unwrap_or(0) as u64;
+        if modified > 0 && now.saturating_sub(modified) > PASTE_KEEP_SECS {
+            let _ = sftp.remove_file(format!("{dir}/{name}")).await;
+        }
+    }
+}
+
 /// Overwrite a remote file with the given text (CREATE | WRITE | TRUNCATE).
 async fn write_text_file(sftp: &SftpSession, remote: &str, content: &str) -> Result<()> {
     use tokio::io::AsyncWriteExt;
@@ -2079,6 +2409,29 @@ fn parent_dir(path: &str) -> String {
     }
 }
 
+/// Where moving `path` into the folder `dir` puts it (#611). `None` when the
+/// entry already lives in that folder, or when `dir` is the entry itself or
+/// inside it — dropping a folder on its own child is not a move.
+fn move_destination(path: &str, dir: &str) -> Option<String> {
+    let dir = dir.trim_end_matches('/');
+    let dir = if dir.is_empty() { "/" } else { dir };
+    let path = path.trim_end_matches('/');
+    let name = base_name(path);
+    if parent_dir(path) == dir || path == dir {
+        return None;
+    }
+    if let Some(rest) = dir.strip_prefix(path) {
+        if rest.starts_with('/') {
+            return None;
+        }
+    }
+    Some(if dir == "/" {
+        format!("/{name}")
+    } else {
+        format!("{dir}/{name}")
+    })
+}
+
 /// Open a local file with the OS default application.
 ///
 /// Security: we must NOT route the path through a shell.  The previous
@@ -2131,6 +2484,480 @@ pub(crate) fn open_with_os(path: &str) {
 #[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn open_with_os(path: &str) {
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+
+/// External editor chosen in Settings › SFTP (#553): program + argument line.
+/// Empty program = edit with the OS default app, as before.
+static EXTERNAL_EDITOR: std::sync::RwLock<(String, String)> =
+    std::sync::RwLock::new((String::new(), String::new()));
+
+/// Set by the config store on load and whenever the setting changes.
+pub(crate) fn set_external_editor(program: &str, args: &str) {
+    if let Ok(mut editor) = EXTERNAL_EDITOR.write() {
+        *editor = (program.to_string(), args.to_string());
+    }
+}
+
+/// The argv for opening `file` in `program`: the argument line split like a
+/// command line, with `{file}` replaced by the path; without `{file}` the path
+/// is appended as the last argument.
+fn editor_argv(args: &str, file: &str) -> Vec<String> {
+    let mut argv = crate::terminal::args::split_args(args);
+    let mut placed = false;
+    for arg in &mut argv {
+        if arg.contains("{file}") {
+            *arg = arg.replace("{file}", file);
+            placed = true;
+        }
+    }
+    if !placed {
+        argv.push(file.to_string());
+    }
+    argv
+}
+
+/// Start `program` on `file` directly — never through a shell, so a remote
+/// file name can't inject commands. On macOS an `.app` bundle is started
+/// with `open -a`.
+pub(crate) fn launch_editor(program: &str, args: &str, file: &str) -> std::io::Result<()> {
+    let argv = editor_argv(args, file);
+    #[cfg(target_os = "macos")]
+    if program.trim_end_matches('/').ends_with(".app") {
+        let mut command = std::process::Command::new("open");
+        command.arg("-a").arg(program).arg(file);
+        let extra: Vec<_> = argv.iter().filter(|a| a.as_str() != file).collect();
+        if !extra.is_empty() {
+            command.arg("--args").args(extra);
+        }
+        return command.spawn().map(|_| ());
+    }
+    std::process::Command::new(program).args(&argv).spawn().map(|_| ())
+}
+
+/// Open a downloaded copy for editing: in the editor chosen in Settings, else
+/// with the OS default app. A configured editor that fails to start is an
+/// error — never a fallback to the file association, which on Windows *runs*
+/// `.js` / `.vbs` files instead of opening them (#553).
+fn edit_with_editor(path: &str) -> Result<(), String> {
+    let (program, args) = EXTERNAL_EDITOR
+        .read()
+        .map(|editor| editor.clone())
+        .unwrap_or_default();
+    if program.trim().is_empty() {
+        open_with_os(path);
+        return Ok(());
+    }
+    launch_editor(program.trim(), &args, path).map_err(|error| format!("{program}: {error}"))
+}
+
+/// "Choose program…" on Windows (#553): ask with the system "Open with"
+/// dialog for `path`. It lists the apps registered for the file's extension
+/// (and "look for another app"), then opens the file in the one picked.
+/// `Ok(false)` = the user cancelled.
+async fn choose_and_open(path: String) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        // Shell dialogs need a single-threaded COM apartment; a thread of its
+        // own also keeps the modal dialog from blocking this SFTP worker.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(open_with_dialog(&path));
+        });
+        rx.await.map_err(|_| "the Open with dialog stopped unexpectedly".to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("the system Open with dialog is only available on Windows".to_string())
+    }
+}
+
+#[cfg(windows)]
+fn open_with_dialog(path: &str) -> Result<bool, String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    struct OpenAsInfo {
+        file: *const u16,
+        class: *const u16,
+        flags: u32,
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHOpenWithDialog(hwnd_parent: isize, info: *const OpenAsInfo) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut core::ffi::c_void, co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+    // Open the file in the chosen app; never offer "always use this app", so
+    // picking an editor here doesn't change the system file association.
+    const OAIF_EXEC: u32 = 0x4;
+    const OAIF_HIDE_REGISTRATION: u32 = 0x20;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const HRESULT_ERROR_CANCELLED: i32 = 0x8007_04C7_u32 as i32;
+    let file: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
+    let info = OpenAsInfo {
+        file: file.as_ptr(),
+        class: std::ptr::null(),
+        flags: OAIF_EXEC | OAIF_HIDE_REGISTRATION,
+    };
+    // SAFETY: `info` and `file` outlive the (modal, synchronous) call, and
+    // every successful CoInitializeEx is balanced by CoUninitialize.
+    unsafe {
+        let init = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+        let result = SHOpenWithDialog(0, &info);
+        if init >= 0 {
+            CoUninitialize();
+        }
+        match result {
+            0 => Ok(true),
+            HRESULT_ERROR_CANCELLED => Ok(false),
+            other => Err(format!("Open with dialog failed (0x{:08X})", other as u32)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod transfer_slot_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn a_free_slot_is_taken_without_queueing() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_TRANSFERS));
+        let queued = AtomicUsize::new(0);
+        let cancel = AtomicBool::new(false);
+        let mut held = Vec::new();
+        for _ in 0..MAX_PARALLEL_TRANSFERS {
+            let permit = wait_for_slot(&slots, &cancel, || { queued.fetch_add(1, Ordering::SeqCst); }, || {}).await;
+            held.push(permit.expect("a free slot"));
+        }
+        assert_eq!(queued.load(Ordering::SeqCst), 0);
+        assert_eq!(slots.available_permits(), 0);
+    }
+
+    #[tokio::test]
+    async fn extra_transfers_wait_their_turn_instead_of_failing() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let busy = slots.clone().try_acquire_owned().unwrap();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let waiter = {
+            let (slots, queued) = (slots.clone(), queued.clone());
+            tokio::spawn(async move {
+                let cancel = AtomicBool::new(false);
+                wait_for_slot(&slots, &cancel, || { queued.fetch_add(1, Ordering::SeqCst); }, || {})
+                    .await
+                    .is_some()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(queued.load(Ordering::SeqCst), 1, "shown as Queued");
+        assert!(!waiter.is_finished(), "still waiting while the slot is busy");
+        drop(busy);
+        assert!(waiter.await.unwrap(), "starts once a slot frees up");
+    }
+
+    #[tokio::test]
+    async fn a_queued_transfer_can_be_cancelled() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let _busy = slots.clone().try_acquire_owned().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let waiter = {
+            let (slots, cancel, cancelled) = (slots.clone(), cancel.clone(), cancelled.clone());
+            tokio::spawn(async move {
+                wait_for_slot(&slots, &cancel, || {}, || { cancelled.fetch_add(1, Ordering::SeqCst); })
+                    .await
+                    .is_none()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.store(true, Ordering::SeqCst);
+        assert!(waiter.await.unwrap(), "gave up the place in the queue");
+        assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+        assert_eq!(slots.available_permits(), 0, "the running transfer keeps its slot");
+    }
+}
+
+#[cfg(test)]
+mod transfer_batch_tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    fn upload_job(id: &str) -> TransferJob {
+        TransferJob {
+            id: id.to_string(),
+            display_name: format!("{id}.txt"),
+            cancel: Arc::new(AtomicBool::new(false)),
+            source: TransferSource::Upload {
+                local: PathBuf::from(format!("{id}.txt")),
+                remote: format!("/remote/{id}.txt"),
+            },
+        }
+    }
+
+    fn transfer_states(rx: &mut mpsc::UnboundedReceiver<SessionEvent>) -> Vec<u8> {
+        let mut states = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let SessionEvent::SftpTransfer { state, .. } = event {
+                states.push(state);
+            }
+        }
+        states
+    }
+
+    #[tokio::test]
+    async fn registration_reveals_the_whole_queue_and_tally_isolates_failures() {
+        let cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let jobs = vec![
+            upload_job("ok1"),
+            upload_job("bad"),
+            upload_job("stop"),
+            upload_job("ok2"),
+        ];
+
+        // Up-front registration: every job is cancellable and has a Queued row
+        // before any per-file transfer runs.
+        register_queued_jobs(&jobs, &cancels, &tx, true);
+        assert_eq!(cancels.lock().unwrap().len(), 4);
+        let queued: Vec<_> = transfer_states(&mut rx);
+        assert_eq!(queued, vec![3, 3, 3, 3]);
+
+        // Results fold in independently; a failure never aborts the rest.
+        let mut outcome = BatchOutcome::default();
+        tally_job_result(&mut outcome, &jobs[0], Ok(true), &tx, true);
+        tally_job_result(
+            &mut outcome,
+            &jobs[1],
+            Err(anyhow!("disk on fire")),
+            &tx,
+            true,
+        );
+        tally_job_result(&mut outcome, &jobs[2], Ok(false), &tx, true);
+        tally_job_result(&mut outcome, &jobs[3], Ok(true), &tx, true);
+        assert_eq!(
+            outcome,
+            BatchOutcome {
+                ok: 2,
+                failed: 1,
+                cancelled: 1
+            }
+        );
+        let states = transfer_states(&mut rx);
+        assert_eq!(states.iter().filter(|s| **s == 2).count(), 1, "failure gets a failed row");
+        assert!(!states.iter().any(|s| *s == 1), "success rows belong to the pipelined impl");
+
+        // End-of-job cleanup leaves the registry empty.
+        for job in &jobs {
+            cancels.lock().unwrap().remove(&job.id);
+        }
+        assert!(cancels.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_empty_batch_registers_nothing() {
+        let cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        register_queued_jobs(&[], &cancels, &tx, true);
+        assert!(cancels.lock().unwrap().is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn upload_enumeration_lists_relative_paths_and_all_dirs() {
+        let root = std::env::temp_dir().join(format!("meatshell-upload-enum-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("sub/inner")).unwrap();
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        std::fs::write(root.join("sub/b.txt"), b"b").unwrap();
+        std::fs::write(root.join("sub/inner/c.txt"), b"c").unwrap();
+
+        let plan = enumerate_upload_jobs(&root, "/remote/root").await.unwrap();
+
+        let mut displays: Vec<_> = plan.jobs.iter().map(|j| j.display_name.clone()).collect();
+        displays.sort();
+        assert_eq!(
+            displays,
+            vec![
+                "a.txt".to_string(),
+                "sub/b.txt".to_string(),
+                "sub/inner/c.txt".to_string()
+            ]
+        );
+        for expected in [
+            "/remote/root",
+            "/remote/root/sub",
+            "/remote/root/sub/inner",
+            "/remote/root/empty",
+        ] {
+            assert!(
+                plan.remote_dirs.contains(&expected.to_string()),
+                "missing mirrored dir {expected}"
+            );
+        }
+        for job in &plan.jobs {
+            match &job.source {
+                TransferSource::Upload { local, remote } => {
+                    assert!(local.is_file());
+                    assert!(remote.starts_with("/remote/root/"));
+                }
+                other => panic!("upload enumeration only yields upload jobs, got {other:?}"),
+            }
+        }
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_enumeration_skips_symlinks() {
+        let root =
+            std::env::temp_dir().join(format!("meatshell-upload-symlink-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("real.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink(root.join("real.txt"), root.join("link.txt")).unwrap();
+
+        let plan = enumerate_upload_jobs(&root, "/remote/root").await.unwrap();
+
+        assert_eq!(plan.jobs.len(), 1);
+        assert_eq!(plan.jobs[0].display_name, "real.txt");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn remote_entry(name: &str, full_path: &str, is_dir: bool) -> RemoteEntry {
+        RemoteEntry {
+            name: name.to_string(),
+            full_path: full_path.to_string(),
+            is_dir,
+            size: if is_dir { 0 } else { 1 },
+            modified: 0,
+            mode: 0,
+            permissions_mode: 0,
+            uid: None,
+            gid: None,
+            owner: None,
+            group: None,
+            file_type: if is_dir { "directory" } else { "file" }.to_string(),
+        }
+    }
+
+    #[test]
+    fn download_listing_expands_into_jobs_and_child_dirs() {
+        let entries = vec![
+            remote_entry("a.txt", "/r/a.txt", false),
+            remote_entry("sub", "/r/sub", true),
+        ];
+
+        let mut jobs = Vec::new();
+        let children = expand_download_listing(&entries, "/local/r", "", &mut jobs);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].display_name, "a.txt");
+        match &jobs[0].source {
+            TransferSource::Download { remote, local } => {
+                assert_eq!(remote, "/r/a.txt");
+                assert_eq!(local, "/local/r/a.txt");
+            }
+            other => panic!("expected download job, got {other:?}"),
+        }
+        assert_eq!(
+            children,
+            vec![(
+                "/r/sub".to_string(),
+                "/local/r/sub".to_string(),
+                "sub".to_string()
+            )]
+        );
+
+        // A non-empty prefix is prepended to display names and child prefixes.
+        let mut nested = Vec::new();
+        let nested_children =
+            expand_download_listing(&entries, "/local/r/sub", "sub", &mut nested);
+        assert_eq!(nested[0].display_name, "sub/a.txt");
+        assert_eq!(nested_children[0].2, "sub/sub");
+    }
+
+    #[test]
+    fn batch_status_text_covers_every_outcome_shape() {
+        let name = "dir";
+        assert_eq!(
+            batch_status_text(
+                &BatchOutcome {
+                    ok: 3,
+                    failed: 0,
+                    cancelled: 0
+                },
+                name,
+                true
+            ),
+            format!("{}: {name}（3 {}）", t("上传完成", "Uploaded"), t("项", "items"))
+        );
+        assert_eq!(
+            batch_status_text(
+                &BatchOutcome {
+                    ok: 1,
+                    failed: 0,
+                    cancelled: 0
+                },
+                "one.txt",
+                false
+            ),
+            format!("{}: one.txt", t("下载完成", "Downloaded"))
+        );
+        let mixed = batch_status_text(
+            &BatchOutcome {
+                ok: 2,
+                failed: 1,
+                cancelled: 1,
+            },
+            name,
+            true,
+        );
+        assert!(mixed.contains(&format!("1/4 {}", t("项", "items"))));
+        assert!(mixed.contains(t("已取消", "Cancelled")));
+    }
+}
+
+#[cfg(test)]
+mod external_editor_tests {
+    use super::editor_argv;
+
+    #[test]
+    fn the_file_is_appended_unless_placed_with_a_placeholder() {
+        assert_eq!(editor_argv("", "C:/t/a.js"), ["C:/t/a.js"]);
+        assert_eq!(editor_argv("-n --wait", "a.js"), ["-n", "--wait", "a.js"]);
+        assert_eq!(editor_argv("-multiInst \"{file}\" -n1", "a b.js"), ["-multiInst", "a b.js", "-n1"]);
+        assert_eq!(editor_argv("--goto={file}:1", "a.js"), ["--goto=a.js:1"]);
+    }
+
+    #[test]
+    fn a_missing_editor_is_an_error_not_a_fallback() {
+        let missing = std::env::temp_dir().join("meatshell-no-such-editor-553.exe");
+        let result = super::launch_editor(missing.to_str().unwrap(), "", "a.js");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn an_existing_editor_is_started_with_the_file() {
+        // A harmless stand-in editor that exits at once.
+        #[cfg(windows)]
+        let (program, args) = ("cmd.exe", "/c exit 0 {file}");
+        #[cfg(not(windows))]
+        let (program, args) = ("true", "");
+        assert!(super::launch_editor(program, args, "a.js").is_ok());
+    }
+
+    #[test]
+    fn a_file_name_stays_one_argument() {
+        // Spaces and shell characters in a (sanitised) name never split it.
+        let argv = editor_argv("-r", "my file & more.js");
+        assert_eq!(argv, ["-r", "my file & more.js"]);
+    }
 }
 
 /// Make a remote-supplied file name safe to use as a *local* file name (for
@@ -2274,6 +3101,7 @@ async fn stage_remote_for_copy(
     handle: &SftpLink,
     remote: &str,
     events: &UnboundedSender<SessionEvent>,
+    cancels: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 ) -> Result<(PathBuf, PathBuf)> {
     let cleanup_root =
         std::env::temp_dir().join(format!("meatshell-remote-copy-{}", Uuid::new_v4()));
@@ -2302,11 +3130,21 @@ async fn stage_remote_for_copy(
             .map(|entries| entries.is_empty())
             .unwrap_or(false);
         if !empty {
-            download_dir(sftp, handle, remote, &local_parent, events).await?;
+            // A staging copy must be complete before it is forwarded to the
+            // target session: batch failures/cancels are errors here, not tallies.
+            let outcome =
+                download_dir(sftp, handle, remote, &local_parent, events, cancels, false).await?;
+            if outcome.failed > 0 || outcome.cancelled > 0 {
+                anyhow::bail!(
+                    "folder copy incomplete: {} failed, {} cancelled",
+                    outcome.failed,
+                    outcome.cancelled
+                );
+            }
         }
     } else {
         let local = local_path.to_string_lossy().to_string();
-        download_impl(handle, remote, &local, &name, &id, events, &no_cancel).await?;
+        download_impl(handle, remote, &local, &name, &id, events, &no_cancel, false, false).await?;
     }
 
     Ok((local_path, cleanup_root))
@@ -2705,17 +3543,39 @@ fn emit_transfer(
     });
 }
 
+/// A short SFTP reply is legal. Only a full block can advance a download.
+async fn read_download_block(
+    raw: &RawSftpSession,
+    handle: &str,
+    offset: u64,
+    length: usize,
+) -> Result<Vec<u8>> {
+    let mut data = Vec::with_capacity(length);
+    while data.len() < length {
+        let pos = offset + data.len() as u64;
+        let remaining = length - data.len();
+        let reply = raw
+            .read(handle, pos, remaining as u32)
+            .await
+            .context("read remote")?;
+        anyhow::ensure!(
+            !reply.data.is_empty() && reply.data.len() <= remaining,
+            "invalid SFTP read at offset {pos}"
+        );
+        data.extend_from_slice(&reply.data);
+    }
+    Ok(data)
+}
+
 /// Download a remote file over a dedicated, *pipelined* raw SFTP channel.
 ///
 /// The high-level reader issues one READ and waits for the reply before the
 /// next, so throughput is capped by the round-trip time (slow on any latent
 /// link). Here we keep many READ requests in flight at once, each tagged with
-/// its absolute offset so out-of-order completion is fine — mirroring
-/// `upload_pipelined`.
+/// its absolute offset. Write replies in request order to avoid holes.
 ///
 /// Returns `Ok(true)` when the whole file was written, or `Ok(false)` if the
-/// transfer was cancelled. In both the cancel and error cases the partial
-/// local file is removed so no half-downloaded junk is left behind.
+/// transfer was cancelled. Resumable downloads retain only a contiguous prefix.
 async fn download_impl(
     handle: &SftpLink,
     remote: &str,
@@ -2724,45 +3584,79 @@ async fn download_impl(
     id: &str,
     events: &UnboundedSender<SessionEvent>,
     cancel: &Arc<AtomicBool>,
+    already_queued: bool,
+    resume: bool,
 ) -> Result<bool> {
-    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-
-    const CHUNK: usize = 32 * 1024;
-    const MAX_INFLIGHT: usize = 32; // ~1 MB outstanding hides the RTT
-
+    // At most MAX_PARALLEL_TRANSFERS channels at once; the rest wait (#554).
+    // Folder batches already emitted their Queued rows during enumeration.
+    let Some(_slot) = (if already_queued {
+        handle.acquire_slot(cancel).await
+    } else {
+        handle.transfer_slot(events, id, name, false, cancel).await
+    }) else {
+        return Ok(false);
+    };
     let stream = handle
         .elevation
         .open_stream(&handle.handle)
         .await
         .context("open sftp download channel")?;
-    let raw = Arc::new(RawSftpSession::new(stream));
+    let raw = RawSftpSession::new(stream);
     raw.init().await.context("sftp download handshake")?;
 
-    let total = raw
-        .stat(remote)
-        .await
-        .ok()
-        .and_then(|a| a.attrs.size)
-        .unwrap_or(0);
+    download_stream(
+        &raw, &handle.source, remote, local, name, id, events, cancel, resume,
+    )
+    .await
+}
+
+async fn download_stream(
+    raw: &RawSftpSession,
+    source: &str,
+    remote: &str,
+    local: &str,
+    name: &str,
+    id: &str,
+    events: &UnboundedSender<SessionEvent>,
+    cancel: &AtomicBool,
+    resume: bool,
+) -> Result<bool> {
+    use tokio::io::AsyncWriteExt;
+
+    const CHUNK: usize = 32 * 1024;
+    const MAX_INFLIGHT: usize = 32; // ~1 MB outstanding hides the RTT
+
+    let attrs = raw.stat(remote).await.ok().map(|reply| reply.attrs);
+    let total = attrs.as_ref().and_then(|a| a.size).unwrap_or(0);
+    let mtime = attrs.and_then(|a| a.mtime);
     let fhandle = raw
         .open(remote, OpenFlags::READ, FileAttributes::default())
         .await
         .with_context(|| format!("open remote {remote}"))?
         .handle;
-    let mut local_file = tokio::fs::File::create(local)
-        .await
-        .with_context(|| format!("create local {local}"))?;
-
-    emit_transfer(events, id, name, false, 0, total, 0, "");
-
-    let mut done: u64 = 0;
+    let partial = super::partial::path(local, source, remote, total, mtime, resume);
+    let (mut local_file, mut done) = if let Some(path) = &partial {
+        super::partial::open(path, total).await?
+    } else {
+        let file = tokio::fs::File::create(local)
+            .await
+            .with_context(|| format!("create local {local}"))?;
+        (file, 0)
+    };
+    if done > 0 {
+        let start = done.saturating_sub(CHUNK as u64);
+        let tail = read_download_block(raw, &fhandle, start, (done - start) as usize).await?;
+        done = super::partial::verify_tail(&mut local_file, start, &tail).await?;
+    }
+    emit_transfer(events, id, name, false, done, total, 0, "");
     let mut last = Instant::now();
     let mut err: Option<anyhow::Error> = None;
     let mut cancelled = false;
 
     if total > 0 {
-        let mut next_off = 0u64;
-        let mut inflight = FuturesUnordered::new();
+        let mut next_off = done;
+        // Read concurrently but commit in order, so length is a safe restart offset.
+        let mut inflight = futures::stream::FuturesOrdered::new();
         loop {
             if cancel.load(Ordering::Relaxed) {
                 cancelled = true;
@@ -2770,52 +3664,27 @@ async fn download_impl(
             // Top up the pipeline with fresh READ requests.
             while !cancelled && err.is_none() && next_off < total && inflight.len() < MAX_INFLIGHT {
                 let off = next_off;
-                let want = ((total - off) as usize).min(CHUNK);
+                let want = (total - off).min(CHUNK as u64) as usize;
                 next_off += want as u64;
-                let raw2 = raw.clone();
-                let h = fhandle.clone();
-                inflight.push(async move {
-                    // Fill the whole chunk, coping with short reads.
-                    let mut data = Vec::with_capacity(want);
-                    let mut o = off;
-                    let end = off + want as u64;
-                    while o < end {
-                        match raw2.read(h.clone(), o, (end - o) as u32).await {
-                            Ok(d) => {
-                                if d.data.is_empty() {
-                                    break;
-                                }
-                                o += d.data.len() as u64;
-                                data.extend_from_slice(&d.data);
-                            }
-                            Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => break,
-                            Err(e) => return Err(anyhow!("read remote: {e}")),
-                        }
-                    }
-                    Ok::<(u64, Vec<u8>), anyhow::Error>((off, data))
-                });
+                inflight.push_back(read_download_block(raw, &fhandle, off, want));
             }
             if inflight.is_empty() {
                 break;
             }
             match inflight.next().await {
-                Some(Ok((off, data))) => {
-                    if !data.is_empty() {
-                        if let Err(e) = local_file.seek(std::io::SeekFrom::Start(off)).await {
-                            err = Some(anyhow!("seek local: {e}"));
-                        } else if let Err(e) = local_file.write_all(&data).await {
-                            err = Some(anyhow!("write local: {e}"));
-                        } else {
-                            done += data.len() as u64;
-                        }
+                Some(Ok(data)) if err.is_none() && !cancelled => {
+                    if let Err(e) = local_file.write_all(&data).await {
+                        err = Some(anyhow!("write local: {e}"));
+                    } else {
+                        done += data.len() as u64;
                     }
                     if last.elapsed() >= Duration::from_millis(150) {
                         last = Instant::now();
                         emit_transfer(events, id, name, false, done, total, 0, "");
                     }
                 }
-                Some(Err(e)) => err = Some(e),
-                None => {}
+                Some(Err(e)) if err.is_none() && !cancelled => err = Some(e),
+                _ => {}
             }
             if (cancelled || err.is_some()) && inflight.is_empty() {
                 break;
@@ -2855,15 +3724,31 @@ async fn download_impl(
     }
 
     let _ = raw.close(fhandle).await;
+    // Tokio may still have the last write in flight. Finish it before releasing
+    // the lock so an immediate retry sees the complete prefix.
+    local_file.flush().await.context("flush local file")?;
+    cancelled |= cancel.load(Ordering::Relaxed);
+    if partial.is_some() && err.is_none() && !cancelled {
+        let current = raw.stat(remote).await.context("check download source")?.attrs;
+        cancelled |= cancel.load(Ordering::Relaxed);
+        anyhow::ensure!(
+            current.size == Some(total) && current.mtime == mtime,
+            "remote file changed during download"
+        );
+    }
 
     if let Some(e) = err {
         drop(local_file);
-        let _ = tokio::fs::remove_file(local).await;
+        if partial.is_none() {
+            let _ = tokio::fs::remove_file(local).await;
+        }
         return Err(e);
     }
     if cancelled {
         drop(local_file);
-        let _ = tokio::fs::remove_file(local).await;
+        if partial.is_none() {
+            let _ = tokio::fs::remove_file(local).await;
+        }
         emit_transfer(
             events,
             id,
@@ -2876,110 +3761,296 @@ async fn download_impl(
         );
         return Ok(false);
     }
-    local_file.flush().await.context("flush local file")?;
+    if let Some(path) = partial {
+        tokio::fs::rename(path, local)
+            .await
+            .context("finish resumed download")?;
+    }
     emit_transfer(events, id, name, false, done, total.max(done), 1, "");
     Ok(true)
 }
 
-/// Download one remote entry (a file or a whole folder) into an existing local
-/// folder — the dual-pane view's "download to the folder on the left".
-///
-/// Unlike the single-entry `Download` command above, an empty folder is still
-/// created locally (the pane shows what is on the server, and "the folder moved
-/// over" is the expected result there), and the conflict policy applies to
-/// every entry of a multi-selection in the same way.
-#[allow(clippy::too_many_arguments)]
-async fn download_one_into(
-    sftp: &SftpSession,
-    handle: &SftpLink,
-    remote: &str,
-    local_dir: &str,
-    conflict: DownloadConflict,
-    events: &UnboundedSender<SessionEvent>,
-    cancel: &Arc<AtomicBool>,
-    id: &str,
-) -> Result<bool> {
-    let is_dir = sftp
-        .metadata(remote)
-        .await
-        .ok()
-        .map(|m| (m.permissions.unwrap_or(0) & 0o170_000) == 0o040_000)
-        .unwrap_or(false);
-    if is_dir {
-        let dirname = base_name(remote);
-        let _ = events.send(SessionEvent::SftpStatus(format!(
-            "{} {}/...",
-            t("下载文件夹", "Downloading folder"),
-            dirname
-        )));
-        download_dir(sftp, handle, remote, local_dir, events).await?;
-        return Ok(true);
+#[cfg(test)]
+#[path = "resume_tests.rs"]
+mod resume_tests;
+
+/// One file-sized unit of a pre-enumerated folder transfer. Every job gets a
+/// transfer-panel row ("Queued") before any bytes move, so the panel shows the
+/// whole queue instead of revealing files one by one as serial transfers start.
+struct TransferJob {
+    id: String,
+    /// Path relative to the transfer root, `/`-joined (`subdir/a.txt`); a
+    /// top-level file shows its bare name.
+    display_name: String,
+    cancel: Arc<AtomicBool>,
+    source: TransferSource,
+}
+
+#[derive(Debug)]
+enum TransferSource {
+    /// Local file → remote absolute path.
+    Upload { local: PathBuf, remote: String },
+    /// Remote absolute path → local file.
+    Download { remote: String, local: String },
+}
+/// Per-batch tallies for the status line shown once every job has settled.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct BatchOutcome {
+    ok: usize,
+    failed: usize,
+    cancelled: usize,
+}
+
+impl BatchOutcome {
+    fn total(&self) -> usize {
+        self.ok + self.failed + self.cancelled
     }
-    // The server controls the name, so sanitize it before it becomes a local
-    // path (#26) — same rule as the regular download path.
-    let filename = sanitize_filename(&base_name(remote));
-    let requested = download_target_path(remote, local_dir);
-    let local_path = match conflict {
-        DownloadConflict::Replace => requested,
-        DownloadConflict::KeepBoth => available_download_path(&requested),
+}
+
+/// Which pipelined per-file implementation a batch drives.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BatchKind {
+    Upload,
+    Download { resume: bool },
+}
+
+/// Register every job for cancellation and reveal the whole queue in the
+/// transfer panel before any bytes move.
+fn register_queued_jobs(
+    jobs: &[TransferJob],
+    cancels: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    events: &UnboundedSender<SessionEvent>,
+    is_upload: bool,
+) {
+    for job in jobs {
+        cancels
+            .lock()
+            .unwrap()
+            .insert(job.id.clone(), job.cancel.clone());
+        emit_transfer(
+            events,
+            &job.id,
+            &job.display_name,
+            is_upload,
+            0,
+            0,
+            3,
+            t("排队等待中", "Queued"),
+        );
+    }
+}
+
+/// Fold one settled job into the batch tally and emit the terminal failed-row
+/// event. The pipelined impls emit their own progress/success/cancel events
+/// but return `Err` without emitting a failure row, so the batch owns that.
+fn tally_job_result(
+    outcome: &mut BatchOutcome,
+    job: &TransferJob,
+    result: Result<bool>,
+    events: &UnboundedSender<SessionEvent>,
+    is_upload: bool,
+) {
+    match result {
+        Ok(true) => outcome.ok += 1,
+        Ok(false) => outcome.cancelled += 1,
+        Err(e) => {
+            outcome.failed += 1;
+            emit_transfer(
+                events,
+                &job.id,
+                &job.display_name,
+                is_upload,
+                0,
+                0,
+                2,
+                &e.to_string(),
+            );
+        }
+    }
+}
+
+/// Run pre-enumerated transfer jobs concurrently, bounded by the connection's
+/// `transfer_slots` semaphore. Every job is registered for cancellation and
+/// shows a Queued row before it starts; failures are isolated and tallied, not
+/// propagated, so one bad file never abandons the remaining queue.
+async fn run_transfer_batch(
+    jobs: Vec<TransferJob>,
+    cancels: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    events: &UnboundedSender<SessionEvent>,
+    handle: &SftpLink,
+    kind: BatchKind,
+) -> BatchOutcome {
+    let is_upload = kind == BatchKind::Upload;
+    register_queued_jobs(&jobs, cancels, events, is_upload);
+
+    // All futures exist at once, but each blocks on the fair transfer-slots
+    // semaphore inside the pipelined impl, so actual channel concurrency stays
+    // capped at MAX_PARALLEL_TRANSFERS.
+    let mut pending: FuturesUnordered<_> = jobs
+        .iter()
+        .map(|job| async move {
+            let result = match (kind, &job.source) {
+                (BatchKind::Upload, TransferSource::Upload { local, remote }) => {
+                    upload_pipelined(
+                        handle,
+                        local,
+                        remote,
+                        &job.display_name,
+                        &job.id,
+                        events,
+                        &job.cancel,
+                        true,
+                    )
+                    .await
+                }
+                (BatchKind::Download { resume }, TransferSource::Download { remote, local }) => {
+                    download_impl(
+                        handle,
+                        remote,
+                        local,
+                        &job.display_name,
+                        &job.id,
+                        events,
+                        &job.cancel,
+                        true,
+                        resume,
+                    )
+                    .await
+                }
+                _ => unreachable!("job source does not match its batch kind"),
+            };
+            (job, result)
+        })
+        .collect();
+
+    let mut outcome = BatchOutcome::default();
+    while let Some((job, result)) = pending.next().await {
+        cancels.lock().unwrap().remove(&job.id);
+        tally_job_result(&mut outcome, job, result, events, is_upload);
+    }
+    outcome
+}
+
+/// Status-line summary once a folder batch settles. `name` is the root's own
+/// name, used on the all-success paths.
+fn batch_status_text(outcome: &BatchOutcome, name: &str, is_upload: bool) -> String {
+    let done_word = if is_upload {
+        t("上传完成", "Uploaded")
+    } else {
+        t("下载完成", "Downloaded")
     };
-    download_impl(
-        handle,
-        remote,
-        &local_path.to_string_lossy(),
-        &filename,
-        id,
-        events,
-        cancel,
-    )
-    .await
+    let fail_word = if is_upload {
+        t("上传失败", "Upload failed")
+    } else {
+        t("下载失败", "Download failed")
+    };
+    let items = t("项", "items");
+    let sep = if is_en() { ", " } else { "，" };
+    let (open, close) = if is_en() { (" (", ")") } else { ("（", "）") };
+    if outcome.failed > 0 {
+        let mut text = format!("{fail_word}: {}/{} {items}", outcome.failed, outcome.total());
+        if outcome.cancelled > 0 {
+            text.push_str(&format!(
+                "{sep}{} {} {items}",
+                t("已取消", "Cancelled"),
+                outcome.cancelled
+            ));
+        }
+        text
+    } else if outcome.cancelled > 0 {
+        format!(
+            "{}: {}/{} {items}",
+            t("已取消", "Cancelled"),
+            outcome.cancelled,
+            outcome.total()
+        )
+    } else if outcome.total() == 1 {
+        format!("{done_word}: {name}")
+    } else {
+        format!("{done_word}: {name}{open}{} {items}{close}", outcome.ok)
+    }
+}
+
+/// Turn one listed remote directory into download jobs and child-directory
+/// stack entries. Pure (no SFTP / filesystem I/O) so folder expansion is unit
+/// testable with synthetic entries. Names are sanitized (#26) before becoming
+/// local paths.
+fn expand_download_listing(
+    entries: &[RemoteEntry],
+    ldir: &str,
+    prefix: &str,
+    jobs: &mut Vec<TransferJob>,
+) -> Vec<(String, String, String)> {
+    let mut child_dirs = Vec::new();
+    for entry in entries {
+        let name = sanitize_filename(&entry.name);
+        let lchild = format!("{}/{}", ldir, name);
+        let display = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if entry.is_dir {
+            child_dirs.push((entry.full_path.clone(), lchild, display));
+        } else {
+            jobs.push(TransferJob {
+                id: Uuid::new_v4().to_string(),
+                display_name: display,
+                cancel: Arc::new(AtomicBool::new(false)),
+                source: TransferSource::Download {
+                    remote: entry.full_path.clone(),
+                    local: lchild,
+                },
+            });
+        }
+    }
+    child_dirs
+}
+
+/// Enumerate a remote directory tree into download jobs, mirroring every
+/// directory to a sanitized local name (#26) so a hostile server can't escape
+/// the chosen folder.
+async fn collect_download_jobs(
+    sftp: &SftpSession,
+    remote_root: &str,
+    local_root: &str,
+    jobs: &mut Vec<TransferJob>,
+) -> Result<()> {
+    tokio::fs::create_dir_all(local_root)
+        .await
+        .with_context(|| format!("create local dir {local_root}"))?;
+    // (remote dir, local dir, display prefix relative to the transfer root).
+    let mut stack = vec![(
+        remote_root.trim_end_matches('/').to_string(),
+        local_root.to_string(),
+        String::new(),
+    )];
+    while let Some((rdir, ldir, prefix)) = stack.pop() {
+        let entries = list_dir_impl(sftp, &rdir).await?;
+        stack.extend(expand_download_listing(&entries, &ldir, &prefix, jobs));
+    }
+    Ok(())
 }
 
 /// Recursively download a remote directory tree under `local_parent` (#50).
-/// Iterative (work-stack) rather than a boxed async recursion: each remote dir
-/// is mirrored to a sanitized local name, then its files are downloaded with the
-/// same per-file pipeline used for single downloads. Names are sanitized (#26)
-/// so a hostile server can't escape the chosen folder.
+/// Files are pre-enumerated into queued jobs and then run concurrently through
+/// the shared batch scheduler (capped by `transfer_slots`).
 async fn download_dir(
     sftp: &SftpSession,
     handle: &SftpLink,
     remote_root: &str,
     local_parent: &str,
     events: &UnboundedSender<SessionEvent>,
-) -> Result<()> {
-    // Folder transfers aren't individually cancellable from the UI; a throwaway
-    // never-set flag satisfies download_impl's signature.
-    let no_cancel = Arc::new(AtomicBool::new(false));
+    cancels: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    resume: bool,
+) -> Result<BatchOutcome> {
     let root_name = sanitize_filename(&base_name(remote_root));
     let root_local = format!("{}/{}", local_parent.trim_end_matches('/'), root_name);
-    // (remote_dir, local_dir) pairs still to mirror.
-    let mut stack = vec![(remote_root.trim_end_matches('/').to_string(), root_local)];
-    while let Some((rdir, ldir)) = stack.pop() {
-        tokio::fs::create_dir_all(&ldir)
-            .await
-            .with_context(|| format!("create local dir {ldir}"))?;
-        for entry in list_dir_impl(sftp, &rdir).await? {
-            if entry.is_dir {
-                let child_local = format!("{}/{}", ldir, sanitize_filename(&entry.name));
-                stack.push((entry.full_path, child_local));
-            } else {
-                let fname = sanitize_filename(&entry.name);
-                let lpath = format!("{}/{}", ldir, fname);
-                let id = Uuid::new_v4().to_string();
-                download_impl(
-                    handle,
-                    &entry.full_path,
-                    &lpath,
-                    &fname,
-                    &id,
-                    events,
-                    &no_cancel,
-                )
-                .await?;
-            }
-        }
-    }
-    Ok(())
+    let mut jobs = Vec::new();
+    collect_download_jobs(sftp, remote_root, &root_local, &mut jobs).await?;
+    let outcome =
+        run_transfer_batch(jobs, cancels, events, handle, BatchKind::Download { resume }).await;
+    Ok(outcome)
 }
 
 /// Recursively remove a remote directory tree (#50 follow-up).
@@ -3031,22 +4102,24 @@ async fn available_remote_name(sftp: &SftpSession, dir: &str, name: &str) -> Str
     candidate
 }
 
-async fn upload_dir(
-    handle: &SftpLink,
-    sftp: &SftpSession,
-    local_root: &Path,
-    remote_parent: &str,
-    remote_name: &str,
-    events: &UnboundedSender<SessionEvent>,
-) -> Result<()> {
-    // Folder uploads aren't individually cancellable from the UI; a throwaway
-    // never-set flag satisfies upload_pipelined's signature.
-    let no_cancel = Arc::new(AtomicBool::new(false));
-    let remote_root = format!("{}/{}", remote_parent.trim_end_matches('/'), remote_name);
-    let mut stack = vec![(local_root.to_path_buf(), remote_root)];
-    while let Some((ldir, rdir)) = stack.pop() {
-        // Best-effort mkdir; an error usually just means the dir already exists.
-        let _ = sftp.create_dir(&rdir).await;
+/// Pre-enumerated local tree: the file jobs and every remote directory that
+/// must exist before their uploads start.
+struct UploadPlan {
+    jobs: Vec<TransferJob>,
+    remote_dirs: Vec<String>,
+}
+
+/// Walk a local directory tree without touching SFTP, producing one upload
+/// job per regular file and the mirror list of remote directories. Symlinks
+/// and other special files are skipped, matching the previous serial
+/// implementation. Display names are relative to the transfer root
+/// (`subdir/a.txt`; a top-level file shows its bare name).
+async fn enumerate_upload_jobs(local_root: &Path, remote_root: &str) -> Result<UploadPlan> {
+    let mut jobs = Vec::new();
+    let mut remote_dirs = vec![remote_root.to_string()];
+    // (local dir, remote dir, display prefix relative to the transfer root).
+    let mut stack = vec![(local_root.to_path_buf(), remote_root.to_string(), String::new())];
+    while let Some((ldir, rdir, prefix)) = stack.pop() {
         let mut rd = tokio::fs::read_dir(&ldir)
             .await
             .with_context(|| format!("read local dir {}", ldir.display()))?;
@@ -3054,16 +4127,54 @@ async fn upload_dir(
             let lpath = entry.path();
             let name = local_file_name_utf8(&lpath)?;
             let rchild = format!("{}/{}", rdir, name);
+            let display = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
             let ft = entry.file_type().await.context("file type")?;
             if ft.is_dir() {
-                stack.push((lpath, rchild));
+                remote_dirs.push(rchild.clone());
+                stack.push((lpath, rchild, display));
             } else if ft.is_file() {
-                let id = Uuid::new_v4().to_string();
-                upload_pipelined(handle, &lpath, &rchild, &name, &id, events, &no_cancel).await?;
+                jobs.push(TransferJob {
+                    id: Uuid::new_v4().to_string(),
+                    display_name: display,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    source: TransferSource::Upload {
+                        local: lpath,
+                        remote: rchild,
+                    },
+                });
             }
         }
     }
-    Ok(())
+    Ok(UploadPlan { jobs, remote_dirs })
+}
+
+/// Recursively upload a local directory tree. Files are pre-enumerated into
+/// queued jobs (each gets a panel row before any bytes move) and then run
+/// concurrently through the shared batch scheduler, capped by
+/// `transfer_slots`. Remote directories are created first so every queued
+/// upload's parent already exists.
+async fn upload_dir(
+    handle: &SftpLink,
+    sftp: &SftpSession,
+    local_root: &Path,
+    remote_parent: &str,
+    remote_name: &str,
+    events: &UnboundedSender<SessionEvent>,
+    cancels: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+) -> Result<BatchOutcome> {
+    let remote_root = format!("{}/{}", remote_parent.trim_end_matches('/'), remote_name);
+    let plan = enumerate_upload_jobs(local_root, &remote_root).await?;
+    // Best-effort mkdir; an error usually just means the dir already exists.
+    for dir in &plan.remote_dirs {
+        let _ = sftp.create_dir(dir).await;
+    }
+    let outcome =
+        run_transfer_batch(plan.jobs, cancels, events, handle, BatchKind::Upload).await;
+    Ok(outcome)
 }
 
 /// Pipelined SFTP upload (#16).
@@ -3083,12 +4194,22 @@ async fn upload_pipelined(
     id: &str,
     events: &UnboundedSender<SessionEvent>,
     cancel: &Arc<AtomicBool>,
+    already_queued: bool,
 ) -> Result<bool> {
     use tokio::io::AsyncReadExt;
 
     const CHUNK: usize = 32 * 1024; // safe SFTP write size
     const MAX_INFLIGHT: usize = 32; // ~1 MB of outstanding writes hides the RTT
 
+    // At most MAX_PARALLEL_TRANSFERS channels at once; the rest wait (#554).
+    // Folder batches already emitted their Queued rows during enumeration.
+    let Some(_slot) = (if already_queued {
+        handle.acquire_slot(cancel).await
+    } else {
+        handle.transfer_slot(events, id, name, true, cancel).await
+    }) else {
+        return Ok(false);
+    };
     let total = tokio::fs::metadata(local)
         .await
         .map(|m| m.len())
@@ -3211,8 +4332,88 @@ struct SftpClientHandler {
 /// The SFTP connection plus how its SFTP channels are opened (#438). Derefs to
 /// the SSH handle, so helpers that only run plain commands take it as is.
 struct SftpLink {
+    source: String,
     handle: client::Handle<SftpClientHandler>,
     elevation: Elevation,
+    /// One permit per transfer that may run at once (#554); see
+    /// `MAX_PARALLEL_TRANSFERS`. Tokio's semaphore is fair, so files start in
+    /// the order they were queued.
+    transfer_slots: Arc<tokio::sync::Semaphore>,
+}
+
+/// Transfers that may run at once on one SFTP connection (#554). Each file
+/// opens its own SFTP channel, and servers cap the channels per connection
+/// (OpenSSH `MaxSessions`, default 10, also used by the browse channel and
+/// remote commands). Uploading many files at once opened one channel per file,
+/// so the extra ones failed with "open sftp upload channel"; now they wait.
+const MAX_PARALLEL_TRANSFERS: usize = 4;
+
+impl SftpLink {
+    fn new(handle: client::Handle<SftpClientHandler>, elevation: Elevation, source: String) -> Self {
+        Self {
+            source,
+            handle,
+            elevation,
+            transfer_slots: Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_TRANSFERS)),
+        }
+    }
+
+    /// Wait for a free transfer slot, held until the returned permit drops.
+    /// A file that has to wait shows "Queued" in the transfer panel and can
+    /// still be cancelled there: `None` = cancelled while queued (the row is
+    /// then marked cancelled).
+    async fn transfer_slot(
+        &self,
+        events: &UnboundedSender<SessionEvent>,
+        id: &str,
+        name: &str,
+        is_upload: bool,
+        cancel: &AtomicBool,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        wait_for_slot(&self.transfer_slots, cancel, || {
+            emit_transfer(events, id, name, is_upload, 0, 0, 3, t("排队等待中", "Queued"));
+        }, || {
+            emit_transfer(events, id, name, is_upload, 0, 0, 4, t("已取消", "Cancelled"));
+        })
+        .await
+    }
+
+    /// Wait for a transfer slot without emitting panel events. Folder batches
+    /// show every Queued row up front during pre-enumeration, so their per-file
+    /// waits must not re-emit (or flash a Cancelled row for a batch cancel).
+    async fn acquire_slot(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        wait_for_slot(&self.transfer_slots, cancel, || {}, || {}).await
+    }
+}
+
+/// Take a permit from `slots`, calling `queued` once if it has to wait and
+/// `cancelled` if `cancel` is set while waiting (then `None`).
+async fn wait_for_slot(
+    slots: &Arc<tokio::sync::Semaphore>,
+    cancel: &AtomicBool,
+    queued: impl FnOnce(),
+    cancelled: impl FnOnce(),
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    if let Ok(permit) = slots.clone().try_acquire_owned() {
+        return Some(permit);
+    }
+    queued();
+    let acquire = slots.clone().acquire_owned();
+    tokio::pin!(acquire);
+    loop {
+        tokio::select! {
+            permit = &mut acquire => return permit.ok(),
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled();
+                    return None;
+                }
+            }
+        }
+    }
 }
 
 impl std::ops::Deref for SftpLink {
@@ -3238,19 +4439,28 @@ fn sftp_handler(session: &Session, events: &UnboundedSender<SessionEvent>) -> Sf
     }
 }
 
-#[async_trait]
 impl Handler for SftpClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        // Certificates cannot be matched against known_hosts; see the client
+        // handler for the same decision.
+        let PublicKeyOrCertificate::PublicKey { key, .. } = server_public_key else {
+            tracing::warn!(
+                host = %self.host,
+                port = self.port,
+                "SSH server presented a host certificate; only plain host keys are supported"
+            );
+            return Ok(false);
+        };
         Ok(
             crate::ssh::verify_host_key(
                 &self.host,
                 self.port,
-                server_public_key,
+                key,
                 &self.events,
                 &self.host_key_wait,
             )
@@ -3315,6 +4525,48 @@ mod transfer_event_tests {
         assert_eq!(samples.last().unwrap().0, TRANSFER_DONE);
         assert!(samples[..samples.len() - 1].iter().all(|s| s.0 == TRANSFER_ACTIVE));
         assert!(samples.windows(2).all(|s| s[0].1 <= s[1].1 && s[0].2 <= s[1].2));
+    }
+}
+
+#[cfg(test)]
+mod move_into_tests {
+    use super::move_destination;
+
+    #[test]
+    fn moving_into_a_sibling_folder_keeps_the_name() {
+        assert_eq!(
+            move_destination("/home/me/a.txt", "/home/me/logs"),
+            Some("/home/me/logs/a.txt".into())
+        );
+        assert_eq!(
+            move_destination("/home/me/logs", "/home/me/archive/2026"),
+            Some("/home/me/archive/2026/logs".into())
+        );
+        // A trailing slash on the folder (breadcrumbs, typed paths) is fine.
+        assert_eq!(
+            move_destination("/srv/a.txt", "/srv/b/"),
+            Some("/srv/b/a.txt".into())
+        );
+        // The root as the destination.
+        assert_eq!(move_destination("/srv/a.txt", "/"), Some("/a.txt".into()));
+    }
+
+    #[test]
+    fn dropping_where_the_entry_already_is_is_a_no_op() {
+        assert_eq!(move_destination("/home/me/a.txt", "/home/me"), None);
+        assert_eq!(move_destination("/home/me/a.txt", "/home/me/"), None);
+        assert_eq!(move_destination("/a.txt", "/"), None);
+    }
+
+    #[test]
+    fn a_folder_cannot_be_dropped_on_itself_or_a_descendant() {
+        assert_eq!(move_destination("/home/me/logs", "/home/me/logs"), None);
+        assert_eq!(move_destination("/home/me/logs", "/home/me/logs/old"), None);
+        // A name that merely starts with the same letters is a different folder.
+        assert_eq!(
+            move_destination("/home/me/logs", "/home/me/logs-old"),
+            Some("/home/me/logs-old/logs".into())
+        );
     }
 }
 

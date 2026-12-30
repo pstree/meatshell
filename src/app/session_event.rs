@@ -78,10 +78,14 @@ pub(super) fn apply_session_event_to_window(
         SessionEvent::Output(chunk) => {
             // Synthetic Output (disconnect hint, editor error, …) — rare, already
             // on the UI thread. Live shell output is ingested on the pump thread.
-            let _ = ingest_terminal_output(bufs, tab_id, chunk.as_bytes());
+            ingest_local_terminal_output(bufs, tab_id, chunk.as_bytes());
             request_tab_render_from_ui(win.as_weak(), tab_id, bufs, gates);
         }
+        SessionEvent::InterruptEpoch(_) => {}
         SessionEvent::Connected => {
+            if win.get_active_tab_id().as_str() == tab_id {
+                collapse_home_after_connect(win);
+            }
             update_tab(&|t| t.connected = true);
             update_terminal(&|t| t.status = crate::i18n::t("已连接", "Connected").into());
             if let Some(st) = statuses.lock().unwrap().get_mut(tab_id) {
@@ -94,43 +98,48 @@ pub(super) fn apply_session_event_to_window(
             }
         }
         SessionEvent::Closed(reason) => {
-            // A disconnected tab remains open for Enter-to-reconnect, but it
-            // must not retain the old firehose scrollback while idle. Keep the
-            // tab, its status, and the currently visible screen; only release
-            // the raw replay stream and deep history, then append the
-            // reconnect hint below onto what was already on screen (#451).
+            let is_serial = statuses
+                .lock()
+                .unwrap()
+                .get(tab_id)
+                .is_some_and(|status| status.serial_session.is_some());
             if let Some(h) = crate::app::term_buf(bufs, tab_id) {
                 let mut b = h.lock().unwrap();
                 if let Some(log) = b.session_log.as_mut() {
                     log.note(&format!("disconnected: {reason}"));
                 }
             }
-            // Print the hint into the terminal itself (FinalShell-style), via a
-            // synthetic Output event so it reuses the normal render path (#79).
-            apply_session_event_to_window(
-                win,
-                editor,
-                window_id,
-                tab_id,
-                SessionEvent::Output(format!(
-                    "\r\n\x1b[31m{}\x1b[0m\r\n",
-                    crate::i18n::t(
-                        "连接已断开,按 Enter 重新连接",
-                        "Disconnected — press Enter to reconnect"
-                    )
-                )),
-                bufs,
-                gates,
-                statuses,
-                local,
-                local_net_hist,
-            );
+            // Keep a serial capture untouched, including its viewport. Report
+            // the disconnect in the status strip, not in the device's output.
+            if !is_serial {
+                // Print the hint into the terminal itself (FinalShell-style), via a
+                // synthetic Output event so it reuses the normal render path (#79).
+                apply_session_event_to_window(
+                    win,
+                    editor,
+                    window_id,
+                    tab_id,
+                    SessionEvent::Output(format!(
+                        "\r\n\x1b[31m{}\x1b[0m\r\n",
+                        crate::i18n::t(
+                            "连接已断开,按 Enter 重新连接",
+                            "Disconnected — press Enter to reconnect"
+                        )
+                    )),
+                    bufs,
+                    gates,
+                    statuses,
+                    local,
+                    local_net_hist,
+                );
+            }
             update_tab(&|t| t.connected = false);
             update_terminal(&|t| {
                 t.status = format!("{} — {reason}", crate::i18n::t("已断开", "Disconnected")).into()
             });
             if let Some(st) = statuses.lock().unwrap().get_mut(tab_id) {
                 st.state = 2;
+                st.serial_stopping = false;
             }
             if win.get_active_tab_id().as_str() == tab_id
                 && (sidebar_updates_visible(win) || win.get_system_info_window_open())
@@ -187,6 +196,16 @@ pub(super) fn apply_session_event_to_window(
             }
             if win.get_active_tab_id().as_str() == tab_id {
                 refresh_process_model(win, statuses);
+            }
+        }
+        SessionEvent::GpuStats { gpus } => {
+            if let Some(st) = statuses.lock().unwrap().get_mut(tab_id) {
+                st.gpus = gpus;
+            }
+            if win.get_active_tab_id().as_str() == tab_id
+                && (sidebar_updates_visible(win) || win.get_system_info_window_open())
+            {
+                refresh_sidebar(win, statuses, local, local_net_hist);
             }
         }
         SessionEvent::TunnelUpdate(rows) => {
@@ -257,17 +276,28 @@ pub(super) fn apply_session_event_to_window(
                     selected: false,
                 })
                 .collect();
-            let (sort_key, sort_dir) = (0..terminals.row_count())
+            let (sort_key, sort_dir, filter) = (0..terminals.row_count())
                 .find_map(|i| {
                     let row = terminals.row_data(i)?;
-                    (row.id.as_str() == tab_id)
-                        .then(|| (row.sftp_sort_key.to_string(), row.sftp_sort_dir))
+                    (row.id.as_str() == tab_id).then(|| {
+                        (
+                            row.sftp_sort_key.to_string(),
+                            row.sftp_sort_dir,
+                            row.sftp_filter.to_string(),
+                        )
+                    })
                 })
                 .unwrap_or_default();
             sort_sftp_entries(&mut slint_entries, &sort_key, sort_dir);
-            let model = ModelRc::from(std::rc::Rc::new(VecModel::from(slint_entries)));
+            // Keep the full listing so the name filter can be edited without
+            // another round trip to the server.
+            let all_entries =
+                ModelRc::from(std::rc::Rc::new(VecModel::from(slint_entries.clone())));
+            let shown = filter_entries(&slint_entries, &filter);
+            let model = ModelRc::from(std::rc::Rc::new(VecModel::from(shown)));
             update_terminal(&|t| {
                 t.sftp_path = path.clone().into();
+                t.sftp_all_entries = all_entries.clone();
                 t.sftp_entries = model.clone();
                 t.sftp_loading = false;
                 // Reset the multi-select counter (#sftp-entries-selection).
@@ -293,6 +323,37 @@ pub(super) fn apply_session_event_to_window(
             // The folder really opened: record it in this session's recent
             // folders and update the bookmark star for the new path (#500).
             win.invoke_sftp_record_visit(tab_id.into(), path.clone().into());
+        }
+        SessionEvent::SftpDirPeek { path, names } => {
+            // Path completion: only the popup changes; the panel stays put.
+            update_terminal(&|t| apply_remote_peek(t, &path, &names));
+        }
+        SessionEvent::SftpPickerEntries { path, entries } => {
+            // Command-bar path picker (#251): only the picker's own state
+            // changes. A stale answer for a folder the user already left is
+            // dropped rather than replacing the folder now on screen.
+            let rows: Vec<SftpEntry> = entries
+                .iter()
+                .map(|e| SftpEntry {
+                    name: e.name.clone().into(),
+                    full_path: e.full_path.clone().into(),
+                    is_dir: e.is_dir,
+                    ..Default::default()
+                })
+                .collect();
+            let model = ModelRc::from(std::rc::Rc::new(VecModel::from(rows)));
+            update_terminal(&|t| {
+                if t.picker_path.as_str() != path.as_str() {
+                    return;
+                }
+                t.picker_entries = model.clone();
+                t.picker_loading = false;
+                t.picker_message = if model.row_count() == 0 {
+                    crate::i18n::t("空文件夹", "Empty folder").into()
+                } else {
+                    "".into()
+                };
+            });
         }
         SessionEvent::SftpStatus(msg) => {
             update_terminal(&|t| t.sftp_status = msg.clone().into());
@@ -403,6 +464,16 @@ pub(super) fn apply_session_event_to_window(
                         .map(|state| state.transfer_speeds.clone())
                 })
             });
+            // O(1) id → row lookup; folder batches emit thousands of these
+            // events, so a linear scan per event would be quadratic.
+            let row_index = NEW_WINDOW_CORE.with(|slot| {
+                slot.borrow().as_ref().and_then(|core| {
+                    core.window_states
+                        .borrow()
+                        .get(&window_id)
+                        .map(|state| state.transfer_row_index.clone())
+                })
+            });
             let speed = speeds
                 .map(|speeds| speeds.observe(&id, transferred, state, sampled_at))
                 .unwrap_or_default();
@@ -416,8 +487,15 @@ pub(super) fn apply_session_event_to_window(
                     }
                 }
                 1 => t("已完成", "Done").to_string(),
-                // Remote-side prep (e.g. tar packing) before bytes start flowing (#100).
-                3 => t("文件准备中", "Preparing...").to_string(),
+                // Remote-side prep (e.g. tar packing) before bytes start flowing
+                // (#100), or waiting for a free transfer slot ("Queued", #554).
+                3 => {
+                    if msg.is_empty() {
+                        t("文件准备中", "Preparing...").to_string()
+                    } else {
+                        msg
+                    }
+                }
                 // User-cancelled transfer (#100).
                 4 => t("已取消", "Cancelled").to_string(),
                 _ => {
@@ -449,18 +527,25 @@ pub(super) fn apply_session_event_to_window(
                 .as_any()
                 .downcast_ref::<VecModel<TransferInfo>>()
             {
-                let mut found = None;
-                for i in 0..model.row_count() {
-                    if let Some(row) = model.row_data(i) {
-                        if row.id.as_str() == id.as_str() {
-                            found = Some(i);
-                            break;
-                        }
-                    }
-                }
-                match found {
+                // Trust the index only while it still points at this id.
+                let located = row_index.as_ref().and_then(|m| {
+                    let idx = *m.borrow().get(&id)?;
+                    model
+                        .row_data(idx)
+                        .map(|r| r.id.as_str() == id.as_str())
+                        .unwrap_or(false)
+                        .then_some(idx)
+                });
+                match located {
                     Some(i) => model.set_row_data(i, rec),
-                    None => model.insert(0, rec), // newest at top
+                    None => {
+                        // Newest at top: the new row takes index 0 and every
+                        // existing row shifts down by one.
+                        if let Some(m) = &row_index {
+                            index_new_row(&mut m.borrow_mut(), &id);
+                        }
+                        model.insert(0, rec);
+                    }
                 }
                 // Drive the breathing indicator on the Transfers toolbar button:
                 // `true` while any row is active (0) or preparing (3); flips back
@@ -557,4 +642,39 @@ thread_local! {
     /// host:port → decision, remembered for this run so a duplicate prompt
     /// (second connection to the same host) is answered without a new dialog.
     pub(super) static HOSTKEY_DECIDED: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+}
+
+/// Record a new transfer row inserted at the top of the transfers model: the
+/// new id takes index 0 and every existing index shifts down by one. Pure so
+/// the index bookkeeping is testable without constructing Slint components.
+fn index_new_row(index: &mut HashMap<String, usize>, id: &str) {
+    for pos in index.values_mut() {
+        *pos += 1;
+    }
+    index.insert(id.to_string(), 0);
+}
+
+#[cfg(test)]
+mod transfer_row_index_tests {
+    use super::*;
+
+    #[test]
+    fn new_rows_take_zero_and_shift_existing_indices() {
+        let mut index = HashMap::new();
+        index_new_row(&mut index, "a");
+        index_new_row(&mut index, "b");
+        index_new_row(&mut index, "c");
+        assert_eq!(index.get("c"), Some(&0));
+        assert_eq!(index.get("b"), Some(&1));
+        assert_eq!(index.get("a"), Some(&2));
+    }
+
+    #[test]
+    fn clearing_drops_every_index() {
+        let mut index = HashMap::new();
+        index_new_row(&mut index, "a");
+        index_new_row(&mut index, "b");
+        index.clear();
+        assert!(index.is_empty());
+    }
 }

@@ -1,5 +1,43 @@
 use super::*;
 
+/// Remote paths copied in the app (#611). `local_snapshot` is the OS clipboard's
+/// file list at the moment of the copy: if it has changed by the time the user
+/// pastes, they copied local files afterwards and Paste uploads those instead.
+#[derive(Clone, Debug)]
+pub(super) struct RemoteClip {
+    pub tab_id: String,
+    pub paths: Vec<String>,
+    pub local_snapshot: Vec<std::path::PathBuf>,
+}
+
+/// Where a paste takes its payload from (#611).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PasteSource {
+    /// Remote entries copied with the list's Copy, pasted back into the session.
+    Remote,
+    /// Files and folders copied in the OS file manager (the #508 behaviour).
+    LocalFiles,
+    /// Neither clipboard holds anything usable.
+    Nothing,
+}
+
+/// Which clipboard wins a paste. The remote clipboard only survives while the OS
+/// clipboard still holds the file list it saw at copy time — a newer local copy
+/// is the more recent intent and takes over.
+pub(super) fn paste_source(
+    clip: Option<&RemoteClip>,
+    local_files: &[std::path::PathBuf],
+) -> PasteSource {
+    match clip {
+        Some(clip) if !local_files.is_empty() && local_files != clip.local_snapshot.as_slice() => {
+            PasteSource::LocalFiles
+        }
+        Some(_) => PasteSource::Remote,
+        None if !local_files.is_empty() => PasteSource::LocalFiles,
+        None => PasteSource::Nothing,
+    }
+}
+
 fn choose_download_conflict(
     owner: DialogOwner,
     remote: &str,
@@ -266,7 +304,7 @@ fn download_into_local_pane(
     };
     if let Ok(handles) = sftp_handles.lock() {
         if let Some(handle) = handles.get(tab_id) {
-            handle.download_into(remotes, local_dir, conflict);
+            handle.download_into(remotes, local_dir, conflict, window.get_download_resume());
             window.set_download_open(true);
         }
     }
@@ -288,6 +326,7 @@ fn wire_sftp_split_callbacks(window: &AppWindow, sftp_handles: &SftpHandles) {
             let mut enable = false;
             let mut path = String::new();
             let mut loaded = false;
+            let mut filtered = false;
             for i in 0..model.row_count() {
                 let Some(row) = model.row_data(i) else { continue };
                 if row.id.as_str() != tab {
@@ -296,9 +335,15 @@ fn wire_sftp_split_callbacks(window: &AppWindow, sftp_handles: &SftpHandles) {
                 enable = !row.sftp_dual;
                 path = row.sftp_local_path.to_string();
                 loaded = row.sftp_local_entries.row_count() > 0;
+                filtered = !row.sftp_filter.is_empty();
                 break;
             }
             update_terminal_row(model, &tab, |row| row.sftp_dual = enable);
+            if !enable && filtered {
+                // The remote filter box only exists in the split view; don't
+                // leave the classic list silently filtered.
+                set_remote_filter(&w, &tab, "");
+            }
             // Remember the choice so the next launch opens the same view (#532).
             w.set_sftp_split_enabled(enable);
             if enable {
@@ -374,6 +419,17 @@ fn wire_sftp_split_callbacks(window: &AppWindow, sftp_handles: &SftpHandles) {
     }
     {
         let weak = window.as_weak();
+        window.on_sftp_local_check_all(move |tab_id: SharedString, on: bool| {
+            let Some(w) = weak.upgrade() else { return };
+            let terminals = w.get_terminals();
+            let Some(model) = terminals.as_any().downcast_ref::<VecModel<TerminalState>>() else {
+                return;
+            };
+            check_all(model, tab_id.as_str(), on);
+        });
+    }
+    {
+        let weak = window.as_weak();
         window.on_sftp_local_select_range(
             move |tab_id: SharedString, from: i32, to: i32| {
                 let Some(w) = weak.upgrade() else { return };
@@ -396,8 +452,11 @@ fn wire_sftp_split_callbacks(window: &AppWindow, sftp_handles: &SftpHandles) {
         let sftp_handles = sftp_handles.clone();
         let weak = window.as_weak();
         window.on_sftp_local_upload(move |tab_id: SharedString, path: SharedString| {
-            let Some(w) = weak.upgrade() else { return };
-            upload_local_paths(&w, tab_id.as_str(), &sftp_handles, vec![path.to_string()]);
+            let (weak, sftp_handles) = (weak.clone(), sftp_handles.clone());
+            after_pointer_event(move || {
+                let Some(w) = weak.upgrade() else { return };
+                upload_local_paths(&w, tab_id.as_str(), &sftp_handles, vec![path.to_string()]);
+            });
         });
     }
     {
@@ -409,8 +468,13 @@ fn wire_sftp_split_callbacks(window: &AppWindow, sftp_handles: &SftpHandles) {
             let Some(model) = terminals.as_any().downcast_ref::<VecModel<TerminalState>>() else {
                 return;
             };
+            // The selection as it is when the drag ends; the rest waits.
             let paths = selected_paths(model, tab_id.as_str());
-            upload_local_paths(&w, tab_id.as_str(), &sftp_handles, paths);
+            let (weak, sftp_handles) = (weak.clone(), sftp_handles.clone());
+            after_pointer_event(move || {
+                let Some(w) = weak.upgrade() else { return };
+                upload_local_paths(&w, tab_id.as_str(), &sftp_handles, paths);
+            });
         });
     }
     {
@@ -516,17 +580,50 @@ fn wire_sftp_split_callbacks(window: &AppWindow, sftp_handles: &SftpHandles) {
         });
     }
     {
+        // Remote name filter in the split view: re-filter the listing kept in
+        // the tab, so typing costs no SFTP round trip.
+        let weak = window.as_weak();
+        window.on_sftp_set_filter(move |tab_id: SharedString, text: SharedString| {
+            let Some(w) = weak.upgrade() else { return };
+            set_remote_filter(&w, tab_id.as_str(), text.as_str());
+        });
+    }
+    {
+        // Remote path completion: peek the folder being typed without moving the
+        // panel; the answer arrives as `SessionEvent::SftpDirPeek`.
+        let sftp_handles = sftp_handles.clone();
+        let weak = window.as_weak();
+        window.on_sftp_complete_path(move |tab_id: SharedString, text: SharedString| {
+            let Some(w) = weak.upgrade() else { return };
+            let Ok(handles) = sftp_handles.lock() else { return };
+            if let Some(handle) = handles.get(tab_id.as_str()) {
+                request_remote(&w, handle, tab_id.as_str(), text.as_str());
+            }
+        });
+    }
+    {
+        // Local path completion reads the folder on a worker thread.
+        let weak = window.as_weak();
+        window.on_sftp_local_complete_path(move |tab_id: SharedString, text: SharedString| {
+            let Some(w) = weak.upgrade() else { return };
+            request_local(&w, tab_id.as_str(), text.as_str());
+        });
+    }
+    {
         let sftp_handles = sftp_handles.clone();
         let weak = window.as_weak();
         window.on_sftp_download_to_local(
             move |tab_id: SharedString, remote: SharedString| {
-                let Some(w) = weak.upgrade() else { return };
-                download_into_local_pane(
-                    &w,
-                    tab_id.as_str(),
-                    &sftp_handles,
-                    vec![remote.to_string()],
-                );
+                let (weak, sftp_handles) = (weak.clone(), sftp_handles.clone());
+                after_pointer_event(move || {
+                    let Some(w) = weak.upgrade() else { return };
+                    download_into_local_pane(
+                        &w,
+                        tab_id.as_str(),
+                        &sftp_handles,
+                        vec![remote.to_string()],
+                    );
+                });
             },
         );
     }
@@ -539,11 +636,29 @@ fn wire_sftp_split_callbacks(window: &AppWindow, sftp_handles: &SftpHandles) {
             let Some(model) = terminals.as_any().downcast_ref::<VecModel<TerminalState>>() else {
                 return;
             };
+            // The selection as it is when the drag ends; the rest waits.
             let remotes = collect_sftp_selected(model, tab_id.as_str());
-            download_into_local_pane(&w, tab_id.as_str(), &sftp_handles, remotes);
             clear_sftp_selection(model, tab_id.as_str());
+            let (weak, sftp_handles) = (weak.clone(), sftp_handles.clone());
+            after_pointer_event(move || {
+                let Some(w) = weak.upgrade() else { return };
+                download_into_local_pane(&w, tab_id.as_str(), &sftp_handles, remotes);
+            });
         });
     }
+}
+
+/// Run `f` once the current pointer event has been fully handled.
+///
+/// The split view's drag-to-transfer ends inside the pointer-release handler.
+/// A native modal (the "name already exists" question) opened right there,
+/// while the window is still processing the release, comes up inactive behind
+/// it on Windows: the window looks frozen until Alt or Esc surfaces the
+/// dialog, and left alone the app stops responding (#575). Opening it on the
+/// next event-loop turn, after the release, avoids that; for actions that
+/// need no dialog the delay is imperceptible.
+fn after_pointer_event(f: impl FnOnce() + 'static) {
+    slint::Timer::single_shot(std::time::Duration::ZERO, f);
 }
 
 pub(super) fn wire_sftp_callbacks(
@@ -552,6 +667,68 @@ pub(super) fn wire_sftp_callbacks(
     sftp_handles: SftpHandles,
     sftp_last_cwd: SftpLastCwd,
 ) {
+    // Remote clipboard (#611): Copy in the file list stashes remote paths here,
+    // Paste writes them back into a remote folder instead of uploading local
+    // files. Shared by the Copy and Paste callbacks below.
+    let remote_clip: Rc<std::cell::RefCell<Option<RemoteClip>>> =
+        Rc::new(std::cell::RefCell::new(None));
+
+    // Command-bar remote path picker (#251): browse the session's folders and
+    // insert a path into the command input. All state lives on the tab row.
+    {
+        let sftp_handles = sftp_handles.clone();
+        let weak = window.as_weak();
+        window.on_pick_remote_path(move |tab_id: SharedString| {
+            let Some(w) = weak.upgrade() else { return };
+            let start = picker_start_dir(&w, tab_id.as_str());
+            load_picker_dir(&w, &sftp_handles, tab_id.as_str(), &start);
+        });
+    }
+    {
+        let sftp_handles = sftp_handles.clone();
+        let weak = window.as_weak();
+        window.on_pick_remote_entry(
+            move |tab_id: SharedString, path: SharedString, is_dir: bool| {
+                let Some(w) = weak.upgrade() else { return };
+                let tab_id = tab_id.to_string();
+                if is_dir {
+                    let target = if path == ".." {
+                        let current = picker_current_dir(&w, &tab_id);
+                        parent_path(&current)
+                    } else {
+                        path.to_string()
+                    };
+                    load_picker_dir(&w, &sftp_handles, &tab_id, &target);
+                    return;
+                }
+                // A picked file (or "use this folder") goes into the command
+                // input; Rust cannot touch the TextInput, so the row carries the
+                // text and a sequence the view reacts to.
+                let terminals = w.get_terminals();
+                let Some(model) = terminals.as_any().downcast_ref::<VecModel<TerminalState>>()
+                else {
+                    return;
+                };
+                update_terminal_row(model, &tab_id, |row| {
+                    row.picker_insert = path.as_str().into();
+                    row.picker_insert_sequence += 1;
+                    row.picker_open = false;
+                });
+            },
+        );
+    }
+    {
+        let weak = window.as_weak();
+        window.on_close_picker(move |tab_id: SharedString| {
+            let Some(w) = weak.upgrade() else { return };
+            let terminals = w.get_terminals();
+            let Some(model) = terminals.as_any().downcast_ref::<VecModel<TerminalState>>() else {
+                return;
+            };
+            update_terminal_row(model, tab_id.as_str(), |row| row.picker_open = false);
+        });
+    }
+
     // Navigate to a remote path (or ".." to go up one level).
     {
         let sftp_handles = sftp_handles.clone();
@@ -637,12 +814,13 @@ pub(super) fn wire_sftp_callbacks(
                 .map(|w| DialogOwner::of(w.window()))
                 .unwrap_or_default();
             // "Always ask" (#87) forces the folder picker, ignoring the preset.
-            let (preset, always_ask) = weak
+            let (preset, always_ask, resume) = weak
                 .upgrade()
                 .map(|w| {
                     (
                         w.get_download_dir().to_string(),
                         w.get_download_always_ask(),
+                        w.get_download_resume(),
                     )
                 })
                 .unwrap_or_default();
@@ -654,7 +832,7 @@ pub(super) fn wire_sftp_callbacks(
                         } else if let Some(conflict) =
                             choose_download_conflict(owner, &remote_path, &preset)
                         {
-                            h.download(remote_path, preset, conflict);
+                            h.download(remote_path, preset, conflict, resume);
                         }
                         // Pop the transfers panel so progress is visible (user
                         // request: any download opens the download popup).
@@ -677,7 +855,7 @@ pub(super) fn wire_sftp_callbacks(
                             } else if let Some(conflict) =
                                 choose_download_conflict(owner, &remote_path, &local_dir)
                             {
-                                h.download(remote_path, local_dir, conflict);
+                                h.download(remote_path, local_dir, conflict, resume);
                             }
                         }
                     }
@@ -749,11 +927,13 @@ pub(super) fn wire_sftp_callbacks(
         );
     }
 
-    // Paste files / folders copied in the OS file manager or an IDE to upload
-    // them into the remote directory (#508). Right-click › Paste, or the paste
-    // chord while the file list has focus.
+    // Paste (#508, #611): remote entries copied in the list are written back
+    // into the remote directory; otherwise files and folders copied in the OS
+    // file manager are uploaded. Right-click › Paste, or the paste chord while
+    // the file list has focus.
     {
         let sftp_handles = sftp_handles.clone();
+        let remote_clip = remote_clip.clone();
         let weak = window.as_weak();
         window.on_sftp_paste_upload(move |tab_id: SharedString, remote_dir: SharedString| {
             let Some(w) = weak.upgrade() else { return };
@@ -763,16 +943,26 @@ pub(super) fn wire_sftp_callbacks(
                 return;
             }
             let locals = clipboard_upload_paths();
-            if locals.is_empty() {
-                set_sftp_status(
-                    &w,
-                    &tab_id,
-                    t(
-                        "剪贴板里没有文件。请先在文件管理器中复制文件或文件夹，再粘贴到这里。",
-                        "No files on the clipboard. Copy files or folders in your file manager, then paste them here.",
-                    ),
-                );
-                return;
+            let clip = remote_clip.borrow().clone();
+            match paste_source(clip.as_ref(), &locals) {
+                PasteSource::Remote => {
+                    if let Some(clip) = clip {
+                        paste_remote(&w, &sftp_handles, &tab_id, &remote_dir, &clip);
+                    }
+                    return;
+                }
+                PasteSource::LocalFiles => {}
+                PasteSource::Nothing => {
+                    set_sftp_status(
+                        &w,
+                        &tab_id,
+                        t(
+                            "剪贴板里没有文件。请先在文件列表或文件管理器中复制，再粘贴到这里。",
+                            "Nothing to paste. Copy items in the file list or in your file manager, then paste them here.",
+                        ),
+                    );
+                    return;
+                }
             }
             let sync_targets = upload_sync_targets(&w, &sftp_handles, &tab_id);
             let Some(conflict) = resolve_upload_conflict(&w, &tab_id, &locals) else {
@@ -948,6 +1138,34 @@ pub(super) fn wire_sftp_callbacks(
             }
         });
     }
+    // SFTP multi-select: the header's select-all box / Ctrl+A (#566).
+    {
+        let weak = window.as_weak();
+        window.on_sftp_check_all(move |tab_id: SharedString, on: bool| {
+            let Some(w) = weak.upgrade() else { return };
+            let terminals = w.get_terminals();
+            let Some(tm) = terminals.as_any().downcast_ref::<VecModel<TerminalState>>() else {
+                return;
+            };
+            for ti in 0..tm.row_count() {
+                let Some(row) = tm.row_data(ti) else { continue };
+                if row.id.as_str() != tab_id.as_str() {
+                    continue;
+                }
+                if let Some(em) = row
+                    .sftp_entries
+                    .as_any()
+                    .downcast_ref::<VecModel<SftpEntry>>()
+                {
+                    let n = set_all_selection(em, on);
+                    let mut r = row.clone();
+                    r.sftp_selected_count = n as i32;
+                    tm.set_row_data(ti, r);
+                }
+                break;
+            }
+        });
+    }
     // SFTP multi-select: Shift+click range. Like a file manager, the checked
     // set becomes exactly rows `from..=to` (either order); everything else is
     // unchecked.
@@ -1056,6 +1274,7 @@ pub(super) fn wire_sftp_callbacks(
             let owner = DialogOwner::of(w.window());
             let preset = w.get_download_dir().to_string();
             let always_ask = w.get_download_always_ask();
+            let resume = w.get_download_resume();
             if !always_ask && !preset.is_empty() {
                 if let Ok(handles) = sftp_handles.lock() {
                     if let Some(h) = handles.get(tab_id.as_str()) {
@@ -1063,7 +1282,7 @@ pub(super) fn wire_sftp_callbacks(
                             if let Some(conflict) =
                                 choose_download_conflict(owner, &paths[0], &preset)
                             {
-                                h.download(paths[0].clone(), preset.clone(), conflict);
+                                h.download(paths[0].clone(), preset.clone(), conflict, resume);
                             }
                         } else {
                             h.download_archive(remote_dir.clone(), names.clone(), preset.clone());
@@ -1084,7 +1303,7 @@ pub(super) fn wire_sftp_callbacks(
                                     if let Some(conflict) =
                                         choose_download_conflict(owner, &paths[0], &dir)
                                     {
-                                        h.download(paths[0].clone(), dir.clone(), conflict);
+                                        h.download(paths[0].clone(), dir.clone(), conflict, resume);
                                     }
                                 } else {
                                     h.download_archive(
@@ -1191,6 +1410,109 @@ pub(super) fn wire_sftp_callbacks(
             },
         );
     }
+
+    // Remote copy / move inside one session (#611).
+    {
+        let remote_clip = remote_clip.clone();
+        let weak = window.as_weak();
+        window.on_sftp_copy_remote(move |tab_id: SharedString, path: SharedString| {
+            let Some(w) = weak.upgrade() else { return };
+            let path = path.to_string();
+            if path.is_empty() {
+                return;
+            }
+            // Snapshot the OS clipboard so a later local copy takes precedence
+            // over this remote one (see `paste_source`).
+            *remote_clip.borrow_mut() = Some(RemoteClip {
+                tab_id: tab_id.to_string(),
+                paths: vec![path.clone()],
+                local_snapshot: clipboard_upload_paths(),
+            });
+            set_sftp_status(
+                &w,
+                &tab_id,
+                &format!(
+                    "{}: {} — {}",
+                    t("已复制", "Copied"),
+                    remote_name(&path),
+                    t("可在远端目录粘贴", "paste it into a remote folder")
+                ),
+            );
+        });
+    }
+    {
+        let remote_clip = remote_clip.clone();
+        let weak = window.as_weak();
+        window.on_sftp_copy_remote_selected(move |tab_id: SharedString| {
+            let Some(w) = weak.upgrade() else { return };
+            let terminals = w.get_terminals();
+            let Some(tm) = terminals.as_any().downcast_ref::<VecModel<TerminalState>>() else {
+                return;
+            };
+            let paths = collect_sftp_selected(tm, tab_id.as_str());
+            if paths.is_empty() {
+                return;
+            }
+            let count = paths.len();
+            *remote_clip.borrow_mut() = Some(RemoteClip {
+                tab_id: tab_id.to_string(),
+                paths,
+                local_snapshot: clipboard_upload_paths(),
+            });
+            set_sftp_status(
+                &w,
+                &tab_id,
+                &format!(
+                    "{} {count} {} — {}",
+                    t("已复制", "Copied"),
+                    t("项", "items"),
+                    t("可在远端目录粘贴", "paste them into a remote folder")
+                ),
+            );
+        });
+    }
+    // A row dropped on a folder row: move it there (#611).
+    {
+        let sftp_handles = sftp_handles.clone();
+        window.on_sftp_move_into(
+            move |tab_id: SharedString, path: SharedString, dir: SharedString| {
+                let (path, dir) = (path.to_string(), dir.to_string());
+                if path.is_empty() || dir.is_empty() || path == dir {
+                    return;
+                }
+                if let Ok(handles) = sftp_handles.lock() {
+                    if let Some(h) = handles.get(tab_id.as_str()) {
+                        h.move_into(vec![path], dir);
+                    }
+                }
+            },
+        );
+    }
+    {
+        let sftp_handles = sftp_handles.clone();
+        let weak = window.as_weak();
+        window.on_sftp_move_selected_into(move |tab_id: SharedString, dir: SharedString| {
+            let Some(w) = weak.upgrade() else { return };
+            let dir = dir.to_string();
+            if dir.is_empty() {
+                return;
+            }
+            let terminals = w.get_terminals();
+            let Some(tm) = terminals.as_any().downcast_ref::<VecModel<TerminalState>>() else {
+                return;
+            };
+            let paths = collect_sftp_selected(tm, tab_id.as_str());
+            if paths.is_empty() {
+                return;
+            }
+            if let Ok(handles) = sftp_handles.lock() {
+                if let Some(h) = handles.get(tab_id.as_str()) {
+                    h.move_into(paths, dir);
+                }
+            }
+            clear_sftp_selection(tm, tab_id.as_str());
+        });
+    }
     {
         let sftp_handles = sftp_handles.clone();
         window.on_sftp_view(move |tab_id: SharedString, path: SharedString| {
@@ -1241,6 +1563,29 @@ pub(super) fn wire_sftp_callbacks(
             if let Ok(handles) = sftp_handles.lock() {
                 if let Some(h) = handles.get(tab_id.as_str()) {
                     h.open_temp(path.to_string(), true);
+                }
+            }
+        });
+    }
+    // "Choose program…" (#553): the program for this file only. Windows shows
+    // its own "Open with" list for the file's extension once the copy is
+    // downloaded; elsewhere a program is picked here first. Settings › SFTP
+    // keeps the default editor; this never changes it.
+    {
+        let sftp_handles = sftp_handles.clone();
+        let weak = window.as_weak();
+        window.on_sftp_open_with(move |tab_id: SharedString, path: SharedString, edit: bool| {
+            let with = if cfg!(windows) {
+                crate::sftp::OpenWith::Choose
+            } else {
+                let Some(program) = super::DialogOwner::of_weak(&weak).file().pick_file() else {
+                    return;
+                };
+                crate::sftp::OpenWith::Program(program.to_string_lossy().to_string())
+            };
+            if let Ok(handles) = sftp_handles.lock() {
+                if let Some(h) = handles.get(tab_id.as_str()) {
+                    h.open_temp_with(path.to_string(), edit, with);
                 }
             }
         });
@@ -1453,8 +1798,50 @@ fn upload_summary(paths: &[std::path::PathBuf]) -> String {
     }
 }
 
+/// Last path component of a remote path, for status messages.
+pub(super) fn remote_name(path: &str) -> &str {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+}
+
+/// Paste remote entries that were copied with the list's Copy (#611). Same
+/// session → `CopyWithin`; a tab that copied into this one → the existing
+/// cross-session `CopyTo`.
+fn paste_remote(w: &AppWindow, handles: &SftpHandles, tab_id: &str, dir: &str, clip: &RemoteClip) {
+    let Ok(handles) = handles.lock() else { return };
+    let Some(src) = handles.get(clip.tab_id.as_str()) else {
+        set_sftp_status(
+            w,
+            tab_id,
+            t(
+                "复制来源的会话已关闭，请重新复制后再粘贴。",
+                "The session those items were copied from is closed; copy them again.",
+            ),
+        );
+        return;
+    };
+    let count = clip.paths.len();
+    if clip.tab_id == tab_id {
+        src.copy_within(clip.paths.clone(), dir.to_string());
+    } else {
+        let Some(dst) = handles.get(tab_id) else { return };
+        src.copy_to(clip.paths.clone(), dst.commands.clone(), dir.to_string());
+    }
+    w.set_download_open(true);
+    set_sftp_status(
+        w,
+        tab_id,
+        &format!(
+            "{} {} {} → {dir}",
+            t("正在粘贴", "Pasting"),
+            count,
+            t("项", "items")
+        ),
+    );
+}
+
+
 /// Show `message` in the SFTP status line of `tab_id`.
-fn set_sftp_status(w: &AppWindow, tab_id: &str, message: &str) {
+pub(super) fn set_sftp_status(w: &AppWindow, tab_id: &str, message: &str) {
     use slint::Model as _;
     let terminals = w.get_terminals();
     for i in 0..terminals.row_count() {
@@ -1468,10 +1855,136 @@ fn set_sftp_status(w: &AppWindow, tab_id: &str, message: &str) {
     }
 }
 
+/// Remote name filter edited (split view): republish the matches from the full
+/// listing kept in the tab, re-applying the current sort order. The checked set
+/// is cleared, because a hidden checked row would otherwise keep the toolbar
+/// count alive without being part of the batch actions.
+pub(super) fn set_remote_filter(w: &AppWindow, tab_id: &str, text: &str) {
+    let terminals = w.get_terminals();
+    let Some(model) = terminals.as_any().downcast_ref::<VecModel<TerminalState>>() else {
+        return;
+    };
+    update_terminal_row(model, tab_id, |row| {
+        let mut all: Vec<SftpEntry> = (0..row.sftp_all_entries.row_count())
+            .filter_map(|i| row.sftp_all_entries.row_data(i))
+            .collect();
+        let key = row.sftp_sort_key.to_string();
+        for entry in &mut all {
+            entry.selected = false;
+        }
+        let shown = filtered_sftp_entries(&all, &key, row.sftp_sort_dir, text);
+        row.sftp_filter = text.to_string().into();
+        row.sftp_all_entries = ModelRc::from(Rc::new(VecModel::from(all)));
+        row.sftp_entries = ModelRc::from(Rc::new(VecModel::from(shown)));
+        row.sftp_selected_count = 0;
+    });
+}
+
+/// One tab's row, cloned out of the terminals model (#251).
+fn picker_row(window: &AppWindow, tab_id: &str) -> Option<TerminalState> {
+    let terminals = window.get_terminals();
+    let model = terminals.as_any().downcast_ref::<VecModel<TerminalState>>()?;
+    (0..model.row_count())
+        .filter_map(|i| model.row_data(i))
+        .find(|row| row.id.as_str() == tab_id)
+}
+
+/// The folder the picker starts in: the remote cwd the session follows, or the
+/// filesystem root when nothing is known yet.
+fn picker_start_dir(window: &AppWindow, tab_id: &str) -> String {
+    picker_row(window, tab_id)
+        .map(|row| row.sftp_path.to_string())
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| "/".to_string())
+}
+
+fn picker_current_dir(window: &AppWindow, tab_id: &str) -> String {
+    picker_row(window, tab_id)
+        .map(|row| row.picker_path.to_string())
+        .unwrap_or_else(|| "/".to_string())
+}
+
+/// Ask the SFTP worker for `path` and mark the picker as loading. Without a
+/// worker (local session, still connecting) the row explains itself instead.
+fn load_picker_dir(window: &AppWindow, handles: &SftpHandles, tab_id: &str, path: &str) {
+    let sent = handles
+        .lock()
+        .ok()
+        .and_then(|handles| {
+            handles
+                .get(tab_id)
+                .map(|handle| handle.peek_entries(path.to_string()))
+        })
+        .is_some();
+    let terminals = window.get_terminals();
+    let Some(model) = terminals.as_any().downcast_ref::<VecModel<TerminalState>>() else {
+        return;
+    };
+    update_terminal_row(model, tab_id, |row| {
+        row.picker_open = true;
+        row.picker_path = path.into();
+        row.picker_entries = ModelRc::from(Rc::new(VecModel::<SftpEntry>::default()));
+        row.picker_loading = sent;
+        row.picker_message = if sent {
+            "".into()
+        } else {
+            t(
+                "远端文件服务尚未就绪",
+                "The remote file service is not ready yet",
+            )
+            .into()
+        };
+    });
+}
+
 #[cfg(test)]
 mod paste_upload_tests {
-    use super::{conflicting_names, upload_candidates, upload_summary_parts};
+    use super::{
+        conflicting_names, paste_source, remote_name, upload_candidates, upload_summary_parts,
+        PasteSource, RemoteClip,
+    };
     use std::path::PathBuf;
+
+    fn clip(paths: &[&str], snapshot: &[&str]) -> RemoteClip {
+        RemoteClip {
+            tab_id: "tab".into(),
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+            local_snapshot: snapshot.iter().map(PathBuf::from).collect(),
+        }
+    }
+
+    /// #611: a remote copy is pasted back, unless the OS clipboard moved on.
+    #[test]
+    fn paste_prefers_the_newest_clipboard() {
+        let remote = clip(&["/srv/a.txt"], &[]);
+        // Nothing copied locally before or since: the remote entries win.
+        assert_eq!(paste_source(Some(&remote), &[]), PasteSource::Remote);
+        // Same local file list as at copy time: still the remote entries.
+        let with_snapshot = clip(&["/srv/a.txt"], &["/tmp/local.txt"]);
+        assert_eq!(
+            paste_source(Some(&with_snapshot), &[PathBuf::from("/tmp/local.txt")]),
+            PasteSource::Remote
+        );
+        // A different (newer) local copy takes over.
+        assert_eq!(
+            paste_source(Some(&with_snapshot), &[PathBuf::from("/tmp/other.txt")]),
+            PasteSource::LocalFiles
+        );
+        // No remote copy: behave like #508.
+        assert_eq!(
+            paste_source(None, &[PathBuf::from("/tmp/local.txt")]),
+            PasteSource::LocalFiles
+        );
+        assert_eq!(paste_source(None, &[]), PasteSource::Nothing);
+    }
+
+    #[test]
+    fn remote_names_drop_the_directory_and_trailing_slash() {
+        assert_eq!(remote_name("/srv/app/logs"), "logs");
+        assert_eq!(remote_name("/srv/app/logs/"), "logs");
+        assert_eq!(remote_name("/logs"), "logs");
+        assert_eq!(remote_name("logs"), "logs");
+    }
 
     /// Real OS clipboard: copy two files as a file list (what Explorer /
     /// Finder do) and read them back. Touches the clipboard, so ignored by

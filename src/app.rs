@@ -7,8 +7,13 @@
 //!   * Route Slint callbacks to the right domain module.
 mod agents;
 mod auth_dialogs;
+mod auth_prompt;
 mod aux_windows;
+mod backup;
 mod color_theme;
+mod command_template;
+mod completion;
+mod credentials;
 mod terminal_scheme;
 pub(crate) mod core;
 mod dock_stacks;
@@ -23,6 +28,7 @@ mod hit_test;
 mod editor_syntax;
 #[cfg(windows)]
 mod jump_list;
+mod clipboard_paste;
 mod key_input;
 pub mod launch;
 mod local_shells;
@@ -30,17 +36,23 @@ mod misc_callbacks;
 mod open_window;
 mod panes;
 mod port_forward;
+mod prompt_hint;
 mod quick_commands;
+mod rdp_tabs;
+mod recents;
 mod resource_ui;
 mod save_tab_session;
 mod session_callbacks;
 mod session_event;
 mod session_editor;
+mod jump_picker;
 mod session_models;
 mod session_runtime;
 mod session_trigger;
 mod settings_callbacks;
+mod settings_search;
 mod sftp_callbacks;
+mod sftp_complete;
 mod sftp_local;
 mod sftp_places;
 mod sftp_ui;
@@ -63,6 +75,8 @@ mod window_events;
 
 use self::auth_dialogs::*;
 use self::aux_windows::*;
+use self::command_template::*;
+use self::completion::*;
 use self::dock_stacks::*;
 use self::editor_host::*;
 use self::editor_tabs::*;
@@ -76,6 +90,7 @@ use self::open_window::*;
 use self::panes::*;
 use self::port_forward::*;
 use self::quick_commands::*;
+use self::rdp_tabs::*;
 use self::resource_ui::*;
 use self::session_callbacks::*;
 use self::session_event::*;
@@ -84,6 +99,7 @@ use self::session_runtime::*;
 use self::session_trigger::*;
 use self::settings_callbacks::*;
 use self::sftp_callbacks::*;
+use self::sftp_complete::*;
 use self::sftp_local::*;
 use self::sftp_ui::*;
 use self::sidebar::*;
@@ -105,6 +121,10 @@ use std::sync::{Arc, Mutex};
 #[path = "../tests/app/terminal_ingest/mod.rs"]
 mod ingest_frame_tests;
 
+#[cfg(test)]
+#[path = "../tests/app/rdp_tabs/mod.rs"]
+mod rdp_tab_tests;
+
 use anyhow::{Context, Result};
 use i_slint_backend_winit::WinitWindowAccessor;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -112,7 +132,9 @@ use tokio::runtime::Runtime;
 
 use crate::app::core::{AppCore, TabRoute, TabRoutes, WindowRegistry, WindowState};
 use crate::config::{
-    is_reserved_session_group, named_display_groups, AuthMethod, ConfigStore, OutputHighlightRule,
+    group_ancestors, group_depth, group_in_subtree, group_leaf, group_parent,
+    is_reserved_session_group, named_display_groups, normalize_group_path, AuthMethod, ConfigStore,
+    OutputHighlightRule,
     Secret, Session, SessionKind, SessionLogMode,
 };
 use crate::i18n::t;
@@ -125,23 +147,24 @@ use crate::sftp::{
     download_target_path, spawn_sftp, DownloadConflict, SftpHandles, SftpLastCwd, UploadConflict,
 };
 use crate::ssh::{
-    format_mtime, format_size, spawn_session, test_session_auth, ProcInfo, SessionCommand,
-    SessionEvent, SessionHandle, SystemDetails,
+    format_mtime, format_size, spawn_session, test_session_auth, GpuSample, ProcInfo,
+    SessionCommand, SessionEvent, SessionHandle, SystemDetails,
 };
 #[cfg(windows)]
 use crate::terminal::c0_letter_key_down;
 use crate::terminal::{
     bare_ctrl_marker_workaround_enabled, cell_prefix, clear_pending_paste, compile_output_rules,
-    encode_command_bar_input, encode_mouse_event, encode_pasted_text, is_back_tab,
-    is_terminal_interrupt, key_to_pty_bytes, paste_requires_large_review,
+    encode_command_bar_input, encode_command_bar_input_for, encode_mouse_event, encode_pasted_text, is_back_tab,
+    is_terminal_interrupt, key_to_pty_bytes_with_modes, mouse_report_code, paste_requires_large_review, KeyModes,
     should_drop_bare_ctrl_marker, store_pending_paste, take_pending_paste,
     terminal_uses_bracketed_paste, CsiState, OutputHighlightPreset, PendingPaste, RenderGates,
     TabRenderGate, TermBuffer, TermBufferHandle, TermBuffers, BACK_TAB_BYTES,
 };
 #[cfg(test)]
 use crate::terminal::{
-    build_row, highlight_plain_output, log_level_marker, normalize_pasted_newlines,
-    text_cell_width, vt_span_colors, CompiledOutputRule, HistLine, HistSpan, Line,
+    build_row, highlight_plain_output, key_to_pty_bytes, log_level_marker,
+    normalize_pasted_newlines, text_cell_width, vt_span_colors, CompiledOutputRule, HistLine,
+    HistSpan, Line,
 };
 #[cfg(any(target_os = "windows", test))]
 use crate::terminal::{windows_process_ctrl_release, CtrlKeySide};
@@ -340,7 +363,16 @@ pub fn run(_intent: crate::app::launch::LaunchIntent) -> Result<()> {
     // the Linux desktop shell can match the running window to the installed
     // `meatshell.desktop` entry and show our icon in the dock/taskbar.  (On
     // Windows the icon comes from the embedded .ico, so this is a no-op there.)
-    let _ = slint::set_xdg_app_id("meatshell");
+    //
+    // Slint only stores the id in the context of an already created platform
+    // (`with_global_context` fails with `NoPlatform` otherwise), so this must
+    // run *after* `setup_linux_platform`, which now builds the backend in
+    // automatic renderer mode as well. Without that, the Wayland surface is
+    // created with an empty app_id and GNOME gives it a second dock icon
+    // instead of reusing the pinned `meatshell.desktop` entry.
+    if let Err(err) = slint::set_xdg_app_id("meatshell") {
+        tracing::warn!("failed to set the Wayland app id / X11 WM_CLASS: {err}");
+    }
 
     // Taskbar jump list ("新建窗口") on Windows: register before the first
     // window shows so the entry is available immediately. Failure is
@@ -408,3 +440,7 @@ mod text_editor_tests;
 #[cfg(test)]
 #[path = "../tests/app/modal_layers.rs"]
 mod modal_layers_tests;
+
+#[cfg(test)]
+#[path = "../tests/app/window_focus/mod.rs"]
+mod window_focus_tests;

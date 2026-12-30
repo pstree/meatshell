@@ -45,12 +45,21 @@ The application owns language detection and lexical tokenization in
 
 ## i-slint-backend-winit
 
-Also the published 1.18.1 crate, with two fixes marked `MeatShell patch`:
+Also the published 1.18.1 crate, with four fixes marked `MeatShell patch`:
+
+- `renderer/sw.rs`: recreate the softbuffer surface on Windows once the window
+  is shown and whenever its client area moves within it. softbuffer keeps one
+  `GetDC` handle for the window's life, and on some Windows 10 systems its
+  origin stays where the native frame had put it (#665).
 
 - `accesskit.rs`: never drop the AccessKit adapter on macOS, which avoids a
   Touch Bar crash when a window closes (#488).
 - `lib.rs`: don't materialize windows the app never showed; on Wayland they
   would be mapped immediately and appear in the taskbar.
+- `winitwindowadapter.rs`: also honour a non-opaque window background on
+  Windows when creating the native window. The app keeps transparency off for
+  normal opaque windows, but the detached process monitor draws a drop shadow
+  in a transparent margin and needs per-pixel alpha there.
 
 Dropped as upstream in 1.18: the macOS DisplayLink fallback (1.18 probes the
 `displayLinkWithTarget:selector:` selector itself) and the focus-change

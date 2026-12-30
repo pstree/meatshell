@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { SftpPanel, SftpEntry, SftpTreeNode, SftpLocalPlace, TunnelInfo } from "sftp_panel.slint";
+import { SftpPanel, SftpEntry, SftpTreeNode, SftpLocalPlace, TunnelInfo, SftpPathSuggestion } from "sftp_panel.slint";
 import { TabInfo } from "tabs.slint";
 import { DockExpandButton, ToolStrip } from "widgets.slint";
 
@@ -37,6 +37,15 @@ export struct TermMatch {
     row: int,
     col: int,
     len: int,
+}
+
+// One row of the password picker: a saved credential from Settings ›
+// Credentials, offered when the shell asks for a password. Only the id and the
+// labels reach the UI — the secret itself never leaves Rust.
+export struct CredChoice {
+    id: string,
+    name: string,
+    summary: string,
 }
 
 // Find-bar position across the whole buffer (#535): `current` is 1-based,
@@ -114,8 +123,8 @@ export component QuickDockPanel inherits Rectangle {
     callback dock-drag-move(length, length);
     callback dock-drag-end();
 
-    background: Theme.bg-panel;
-    border-width: 1px;
+    background: Theme.card-bg;
+    border-width: Theme.flat-panels ? 0px : 1px;
     border-color: Theme.border-subtle;
     clip: true;
 
@@ -274,6 +283,8 @@ export component QuickDockPanel inherits Rectangle {
 export component TerminalView inherits Rectangle {
     in property <bool> active: true;
     in property <bool> zen-mode: false;
+    // Width of the whole window, for popups that must stay inside it (#553).
+    in property <length> window-width;
     in property <float> terminal-line-spacing: 1.0;
     in property <bool> extra-paste-shortcuts-enabled: true;
     in property <bool> right-click-copy: false;
@@ -296,12 +307,37 @@ export component TerminalView inherits Rectangle {
     in property <int> scroll-offset;    // current offset (0 = live bottom) (#103)
     in property <bool>   is-alt-screen;
     in property <bool>   mouse-tracked;   // remote app wants mouse events (btop/htop/mc)
+    // Completion popup for the command being typed on the shell prompt line
+    // (#583 follow-up). Rust only fills these when the line really looks like
+    // "prompt + one bare command word"; an empty list draws nothing, and every
+    // key still goes to the shell while it is closed.
+    in property <[string]> hint-items;
+    in property <int>    hint-row;
+    in property <int>    hint-col;
+    // Row highlighted in the popup. Owned by the view so arrow keys redraw
+    // without a round trip through Rust.
+    in-out property <int> hint-selected: 0;
+    callback accept-hint(int /* index */);
+    callback dismiss-hint();
+    // Password picker: the shell stopped echoing on this line, so offer the
+    // saved credentials at the cursor. Clicking a row is the only way to fill
+    // — nothing is typed on a keystroke, so a stray Enter still goes to the
+    // shell as usual.
+    in property <bool> auth-prompt;
+    in property <[CredChoice]> cred-choices;
+    in property <bool> lang-en: false;
+    callback use-credential(string /* credential id */);
+    callback dismiss-auth();
+    callback open-credentials();
     in property <[TermMatch]> find-matches; // search-highlight rectangles
     in property <TermMatch> find-current;   // the match Enter/▲/▼ is on; len 0 = none visible (#535)
     in property <[TermMatch]> selection;    // drag-selection highlight rectangles
 
     in property <string>  sftp-path: "/";
     in property <[SftpEntry]> sftp-entries;
+    in property <string>  sftp-filter;
+    in property <[SftpPathSuggestion]> sftp-suggestions;
+    in property <[SftpPathSuggestion]> sftp-local-suggestions;
     in property <string>  sftp-status: "";
     in property <bool>    sftp-loading: false;
     in property <[SftpTreeNode]> sftp-tree-nodes: [];
@@ -348,6 +384,9 @@ export component TerminalView inherits Rectangle {
     callback sftp-local-toggle-hidden();
     callback sftp-local-sort(string);
     callback sftp-local-set-filter(string);
+    callback sftp-set-filter(string);
+    callback sftp-complete-path(string);
+    callback sftp-local-complete-path(string);
     callback sftp-local-remove-recent(string);
     callback sftp-local-move-bookmark(string, int);
     callback sftp-local-reveal();
@@ -371,6 +410,14 @@ export component TerminalView inherits Rectangle {
     // Which edge of the terminal area the SFTP panel sits on: left|right|top|bottom.
     in-out property <string> sftp-dock: "bottom";
     property <bool> sftp-horizontal: root.sftp-dock == "left" || root.sftp-dock == "right";
+    // The folded SFTP strip is drawn by the window's resource strip (#616):
+    // reserve no space for it here and do not paint a second column.
+    in property <bool> sftp-external-strip: false;
+    // Expanded over the resource panel's collapsed column: the SFTP toolbar
+    // carries the button that re-opens the resource panel (#616).
+    in property <bool> show-resource-expand: false;
+    callback expand-resource();
+    property <bool> sftp-external: root.sftp-external-strip && root.sftp-horizontal && root.sftp-available;
     // Drag-to-dock snap state (mirrors the resource-panel docking in app.slint).
     property <bool> sftp-panel-dragging;
     property <float> sftp-drag-nx;
@@ -392,6 +439,9 @@ export component TerminalView inherits Rectangle {
     // Same rows as history-view, one line each for display (#419). Actions
     // (run / copy / delete / recall) keep using the raw history-view strings.
     in property <[string]> history-preview;
+    // Parallel to history-view: true when the row is a $PATH command rather
+    // than a history entry (#583). Those rows cannot be deleted from history.
+    in property <[bool]> history-is-command;
     property <bool> send-to-all: false;
     in property <bool> cmd-bar-hidden: false;  // toolbar toggle hides the whole bar
     // Effective terminal font size in px: per-session zoom override when > 0,
@@ -412,6 +462,18 @@ export component TerminalView inherits Rectangle {
     // Enter runs history-view[history-selected].
     property <int> history-selected: 0;
     callback run-command(string /* cmd */, bool /* to-all */, bool /* send-enter */);
+    // Remote path picker (#251): browse the session's folders and insert a path
+    // into the command input.
+    in property <bool> picker-open: false;
+    in property <string> picker-path;
+    in property <[SftpEntry]> picker-entries;
+    in property <bool> picker-loading;
+    in property <string> picker-message;
+    in property <string> picker-insert;
+    in property <int> picker-insert-sequence;
+    callback pick-remote-path();
+    callback pick-remote-entry(string /* path */, bool /* is-dir */);
+    callback close-picker();
     callback manage-quick-commands();          // open the add/edit/delete dialog
     callback quick-dock-drag-move(length, length);
     callback quick-dock-drag-end();
@@ -427,7 +489,10 @@ export component TerminalView inherits Rectangle {
     callback copy-text(string);                // copy a history command to clipboard (#96)
     callback delete-history(int /* index */);  // remove a history entry (#96)
     callback delete-history-cmd(string /* cmd */); // remove a history entry by command (#101)
-    callback search-history(string /* query */);   // filter the history dropdown (#101)
+    // Filter the dropdown. `include-commands` is true only for the live
+    // suggestions under the command input, where $PATH commands join the list
+    // (#583); the Ctrl+R panel passes false and sees history only.
+    callback search-history(string /* query */, bool /* include-commands */);
 
     callback send-key(string, bool, bool, bool);
     // Temporary on-device diagnostics for #312. Rust redacts printable text.
@@ -455,6 +520,7 @@ export component TerminalView inherits Rectangle {
     callback sftp-delete(string);
     in property <int> sftp-selected-count;          // checked-entry count (#100)
     callback sftp-toggle-select(int);               // toggle a row's checkbox (#100)
+    callback sftp-check-all(bool);                  // check / clear every row (#566)
     callback sftp-select-range(int, int);           // Shift+click range select
     // Path bookmarks + recent folders (#500).
     in property <[string]> sftp-bookmarks;
@@ -469,10 +535,16 @@ export component TerminalView inherits Rectangle {
     callback sftp-delete-selected();                // delete checked entries (#100)
     callback sftp-copy-to-target(string, string);
     callback sftp-copy-selected-to-target(string);
+    // Remote → remote inside one session (#611).
+    callback sftp-move-into(string, string);
+    callback sftp-move-selected-into(string);
+    callback sftp-copy-remote(string);
+    callback sftp-copy-remote-selected();
     callback sftp-view(string);
     callback sftp-edit(string);
     callback sftp-open-external(string);
     callback sftp-edit-external(string);
+    callback sftp-open-with(string, bool);
     callback sftp-sort-request(string);
     callback sftp-clear-sort();
     callback tunnel-add(string, string, string, string, string, string, bool, bool);
@@ -493,6 +565,7 @@ export component TerminalView inherits Rectangle {
     callback sftp-local-refresh();
     callback sftp-local-open(string);
     callback sftp-local-toggle-select(int);
+    callback sftp-local-check-all(bool);
     callback sftp-local-select-range(int, int);
     callback sftp-local-copy-path(string);
     callback sftp-local-upload(string);
@@ -529,6 +602,10 @@ export component TerminalView inherits Rectangle {
     callback select-clear();                // drop the local selection, no copy (#542)
     callback select-word(int, int);         // double-click word → select + copy (#287)
     callback select-autoscroll(int);        // auto-scroll while dragging past edge (dir: -1 up / +1 down)
+    // Focus in/out, for programs that asked with DECSET ?1004 (vim, tmux,
+    // neovim). Rust only forwards it while the mode is on, and only for a
+    // focused, visible terminal.
+    callback terminal-focus(bool /* focused */);
 
     // Right-click context-menu anchor + find-bar visibility (private UI state).
     property <length> ctx-x;
@@ -543,6 +620,15 @@ export component TerminalView inherits Rectangle {
     // Delay a tracked left-click until we know whether it is a click or a
     // drag. This keeps Vim mouse support while allowing normal text selection.
     property <bool> mouse-press-pending: false;
+    // The top-most layer forwards a tracked left press straight away; this
+    // remembers it so the matching release is forwarded too. Without it the
+    // remote saw `0 … 32 …` and never the release (`m` in SGR), so micro could
+    // not finish a drag selection and Pi could not complete a click (#615).
+    property <bool> mouse-forwarded: false;
+    // Right / middle presses forwarded to a mouse-tracking program, so each
+    // gets its release and a drag reports the button actually held (#603).
+    property <bool> mouse-forwarded-right: false;
+    property <bool> mouse-forwarded-middle: false;
     property <length> mouse-press-x: 0px;
     property <length> mouse-press-y: 0px;
     // Auto-scroll direction while drag-selecting past the visible edge.
@@ -563,6 +649,17 @@ export component TerminalView inherits Rectangle {
                 cmd-input.text = root.quick-external-command;
                 cmd-input.focus();
             }
+        }
+    }
+
+    // A picked remote path lands in the command input; the sequence makes one
+    // pick one insertion even when the same path is chosen twice (#251).
+    changed picker-insert-sequence => {
+        if (root.picker-insert != "") {
+            cmd-input.text = cmd-input.text == ""
+                ? root.picker-insert
+                : cmd-input.text + " " + root.picker-insert;
+            cmd-input.focus();
         }
     }
 
@@ -651,9 +748,12 @@ export component TerminalView inherits Rectangle {
     // scroll-clip.view-y; nothing to sync imperatively here anymore.
     // Reset the history filter whenever the dropdown opens; the search box itself
     // is recreated empty because the `if` subtree is destroyed on close (#101).
+    // A new candidate list always starts on its best row, the way an editor's
+    // completion popup does.
+    changed hint-items => { root.hint-selected = 0; }
     changed history-open => {
         if (root.history-open) {
-            if (!root.history-autocomplete) { root.search-history(""); }
+            if (!root.history-autocomplete) { root.search-history("", false); }
             // List is oldest→newest (#101): default-select the newest entry.
             root.history-selected = root.history-view.length > 0
                 ? root.history-view.length - 1 : 0;
@@ -669,6 +769,14 @@ export component TerminalView inherits Rectangle {
                 root.terminal-resize(root.term-cols, root.term-rows);
             }
         }
+        root.terminal-focus(self.visible && Theme.window-focused);
+    }
+    // DECSET ?1004 focus reporting: tell the program when the window loses or
+    // regains keyboard focus, as xterm does. Mirrored through a local binding
+    // because `changed` cannot watch a qualified global property.
+    property <bool> window-has-focus: Theme.window-focused;
+    changed window-has-focus => {
+        root.terminal-focus(root.visible && self.window-has-focus);
     }
 
     focus-defer-timer := Timer {
@@ -723,7 +831,7 @@ export component TerminalView inherits Rectangle {
         // Side-docked SFTP needs enough room for its compact action row and a
         // usable path field. Clamp legacy/saved widths below that floor instead
         // of letting Slint squeeze controls out of alignment.
-        property <length> sf-w: root.sftp-collapsed ? 36px
+        property <length> sf-w: root.sftp-collapsed ? (root.sftp-external ? 0px : 36px)
             : root.sftp-horizontal ? max(300px, root.sftp-panel-width)
             : root.sftp-panel-width;
         property <length> sf-h: root.sftp-collapsed ? 36px : root.sftp-panel-height;
@@ -840,13 +948,36 @@ export component TerminalView inherits Rectangle {
                                     // Any button press re-takes keyboard focus.
                                     ime-input.focus();
                                     if (ev.button == PointerEventButton.right) {
-                                        if root.right-click-copy && !ev.modifiers.shift {
-                                            if !root.right-click-copy-selection() { root.paste-from-clipboard(); }
+                                        if (root.right-click-copy && !ev.modifiers.shift) {
+                                            // Opt-in right-click copy/paste takes precedence over
+                                            // remote mouse reporting (e.g. Vim's default `mouse=a`),
+                                            // so right-click still pastes inside Vim. Shift+right-click
+                                            // opens the context menu as documented in Settings.
+                                            if !root.right-click-copy-selection() {
+                                                root.paste-from-clipboard();
+                                                ime-input.focus();
+                                            }
+                                        } else if (root.mouse-tracked && !ev.modifiers.shift) {
+                                            // Mouse-tracking TUI (Herdr, mc, vim with mouse=a): the right
+                                            // button is the program's, not ours (#603). Shift+right-click
+                                            // still opens our menu, as in xterm.
+                                            root.mouse-forwarded-right = true;
+                                            root.terminal-mouse(0, 2,
+                                                floor(self.mouse-y / root.cell-h),
+                                                floor(self.mouse-x / root.cell-w));
                                         } else {
                                             root.ctx-x = self.mouse-x;
                                             root.ctx-y = self.mouse-y;
                                             ctx-menu.show();
                                         }
+                                    } else if (ev.button == PointerEventButton.middle
+                                            && root.mouse-tracked && !ev.modifiers.shift) {
+                                        // Same for the middle button: the program gets it instead of
+                                        // our middle-click paste (#603).
+                                        root.mouse-forwarded-middle = true;
+                                        root.terminal-mouse(0, 1,
+                                            floor(self.mouse-y / root.cell-h),
+                                            floor(self.mouse-x / root.cell-w));
                                     } else if (ev.button == PointerEventButton.left
                                             && root.mouse-tracked && !ev.modifiers.shift) {
                                         root.mouse-press-pending = true;
@@ -861,7 +992,17 @@ export component TerminalView inherits Rectangle {
                                             ev.modifiers.shift);
                                     }
                                 } else if (ev.kind == PointerEventKind.up) {
-                                    if (root.extra-paste-shortcuts-enabled && ev.button == PointerEventButton.middle) {
+                                    if (ev.button == PointerEventButton.right && root.mouse-forwarded-right) {
+                                        root.mouse-forwarded-right = false;
+                                        root.terminal-mouse(1, 2,
+                                            floor(self.mouse-y / root.cell-h),
+                                            floor(self.mouse-x / root.cell-w));
+                                    } else if (ev.button == PointerEventButton.middle && root.mouse-forwarded-middle) {
+                                        root.mouse-forwarded-middle = false;
+                                        root.terminal-mouse(1, 1,
+                                            floor(self.mouse-y / root.cell-h),
+                                            floor(self.mouse-x / root.cell-w));
+                                    } else if (root.extra-paste-shortcuts-enabled && ev.button == PointerEventButton.middle) {
                                         root.paste-from-clipboard();
                                         ime-input.focus();
                                     } else if (ev.button == PointerEventButton.left
@@ -931,6 +1072,13 @@ export component TerminalView inherits Rectangle {
                                     root.terminal-mouse(2, 0,
                                         floor(self.mouse-y / root.cell-h),
                                         floor(self.mouse-x / root.cell-w));
+                                } else if (root.mouse-tracked
+                                        && (root.mouse-forwarded-right || root.mouse-forwarded-middle)) {
+                                    // TouchArea.pressed only follows the left button, so a right /
+                                    // middle drag is tracked by its forwarded flag instead (#603).
+                                    root.terminal-mouse(2, root.mouse-forwarded-middle ? 1 : 2,
+                                        floor(self.mouse-y / root.cell-h),
+                                        floor(self.mouse-x / root.cell-w));
                                 }
                             }
                             scroll-event(ev) => {
@@ -967,13 +1115,15 @@ export component TerminalView inherits Rectangle {
                             background: Theme.term-selection;
                         }
 
-                        // Search-match highlights (behind the text).
+                        // Search-match highlights (behind the text). The fill
+                        // follows the dark/light mode and the wallpaper (see
+                        // Theme.find-fill).
                         for m in root.find-matches : Rectangle {
                             x: m.col * root.cell-w;
                             y: m.row * root.cell-h;
                             width: m.len * root.cell-w;
                             height: root.cell-h;
-                            background: Theme.warning.with-alpha(0.45);
+                            background: Theme.find-fill;
                             border-radius: 2px;
                         }
                         // The current match stands out from the others (#535).
@@ -982,7 +1132,7 @@ export component TerminalView inherits Rectangle {
                             y: root.find-current.row * root.cell-h;
                             width: root.find-current.len * root.cell-w;
                             height: root.cell-h;
-                            background: Theme.warning.with-alpha(0.85);
+                            background: Theme.find-current-fill;
                             border-width: 1px;
                             border-color: Theme.warning;
                             border-radius: 2px;
@@ -1074,6 +1224,12 @@ export component TerminalView inherits Rectangle {
                         // the older body TouchArea below the spans, so keep the
                         // terminal's click/select/wheel handling above all text
                         // while leaving the visual output untouched (#198).
+                        //
+                        // It must stay declared BEFORE the two popups below.
+                        // Binding order is z-order here, and a full-size layer
+                        // swallows every press from whatever is declared after
+                        // it — which is exactly how the completion list and the
+                        // password picker ended up visible but unclickable (#600).
                         body-touch-overlay := TouchArea {
                             x: 0px;
                             y: 0px;
@@ -1089,13 +1245,36 @@ export component TerminalView inherits Rectangle {
                                 if (ev.kind == PointerEventKind.down) {
                                     ime-input.focus();
                                     if (ev.button == PointerEventButton.right) {
-                                        if root.right-click-copy && !ev.modifiers.shift {
-                                            if !root.right-click-copy-selection() { root.paste-from-clipboard(); }
+                                        if (root.right-click-copy && !ev.modifiers.shift) {
+                                            // Opt-in right-click copy/paste takes precedence over
+                                            // remote mouse reporting (e.g. Vim's default `mouse=a`),
+                                            // so right-click still pastes inside Vim. Shift+right-click
+                                            // opens the context menu as documented in Settings.
+                                            if !root.right-click-copy-selection() {
+                                                root.paste-from-clipboard();
+                                                ime-input.focus();
+                                            }
+                                        } else if (root.mouse-tracked && !ev.modifiers.shift) {
+                                            // Mouse-tracking TUI (Herdr, mc, vim with mouse=a): the right
+                                            // button is the program's, not ours (#603). Shift+right-click
+                                            // still opens our menu, as in xterm.
+                                            root.mouse-forwarded-right = true;
+                                            root.terminal-mouse(0, 2,
+                                                floor(self.mouse-y / root.cell-h),
+                                                floor(self.mouse-x / root.cell-w));
                                         } else {
                                             root.ctx-x = self.mouse-x;
                                             root.ctx-y = self.mouse-y;
                                             ctx-menu.show();
                                         }
+                                    } else if (ev.button == PointerEventButton.middle
+                                            && root.mouse-tracked && !ev.modifiers.shift) {
+                                        // Same for the middle button: the program gets it instead of
+                                        // our middle-click paste (#603).
+                                        root.mouse-forwarded-middle = true;
+                                        root.terminal-mouse(0, 1,
+                                            floor(self.mouse-y / root.cell-h),
+                                            floor(self.mouse-x / root.cell-w));
                                     } else if (ev.button == PointerEventButton.left
                                             && root.mouse-tracked && !ev.modifiers.shift) {
                                         // Mouse-tracking TUI (btop/htop/mc): forward the
@@ -1106,6 +1285,7 @@ export component TerminalView inherits Rectangle {
                                         if (root.selection.length > 0) {
                                             root.select-clear();
                                         }
+                                        root.mouse-forwarded = true;
                                         root.terminal-mouse(0, 0,
                                             floor(self.mouse-y / root.cell-h),
                                             floor(self.mouse-x / root.cell-w));
@@ -1118,9 +1298,28 @@ export component TerminalView inherits Rectangle {
                                                 ev.modifiers.shift);
                                     }
                                 } else if (ev.kind == PointerEventKind.up) {
-                                    if (root.extra-paste-shortcuts-enabled && ev.button == PointerEventButton.middle) {
+                                    if (ev.button == PointerEventButton.right && root.mouse-forwarded-right) {
+                                        root.mouse-forwarded-right = false;
+                                        root.terminal-mouse(1, 2,
+                                            floor(self.mouse-y / root.cell-h),
+                                            floor(self.mouse-x / root.cell-w));
+                                    } else if (ev.button == PointerEventButton.middle && root.mouse-forwarded-middle) {
+                                        root.mouse-forwarded-middle = false;
+                                        root.terminal-mouse(1, 1,
+                                            floor(self.mouse-y / root.cell-h),
+                                            floor(self.mouse-x / root.cell-w));
+                                    } else if (root.extra-paste-shortcuts-enabled && ev.button == PointerEventButton.middle) {
                                         root.paste-from-clipboard();
                                         ime-input.focus();
+                                    } else if (ev.button == PointerEventButton.left
+                                            && root.mouse-forwarded) {
+                                        // Pair every forwarded press with its release,
+                                        // even if Shift went down mid-drag or the app
+                                        // left mouse mode meanwhile (Rust drops it then).
+                                        root.mouse-forwarded = false;
+                                        root.terminal-mouse(1, 0,
+                                            floor(self.mouse-y / root.cell-h),
+                                            floor(self.mouse-x / root.cell-w));
                                     } else if (ev.button == PointerEventButton.left
                                             && root.mouse-tracked && !ev.modifiers.shift
                                             && root.mouse-press-pending) {
@@ -1179,6 +1378,13 @@ export component TerminalView inherits Rectangle {
                                     root.terminal-mouse(2, 0,
                                         floor(self.mouse-y / root.cell-h),
                                         floor(self.mouse-x / root.cell-w));
+                                } else if (root.mouse-tracked
+                                        && (root.mouse-forwarded-right || root.mouse-forwarded-middle)) {
+                                    // TouchArea.pressed only follows the left button, so a right /
+                                    // middle drag is tracked by its forwarded flag instead (#603).
+                                    root.terminal-mouse(2, root.mouse-forwarded-middle ? 1 : 2,
+                                        floor(self.mouse-y / root.cell-h),
+                                        floor(self.mouse-x / root.cell-w));
                                 }
                             }
                             scroll-event(ev) => {
@@ -1200,6 +1406,166 @@ export component TerminalView inherits Rectangle {
                             }
                         }
 
+                        // IDEA-style completion popup for the command being
+                        // typed (#583 follow-up). Anchored on the cursor cell,
+                        // opened below it when the grid has room and above it
+                        // otherwise. Purely an overlay: the grid underneath is
+                        // untouched and the shell never learns about it.
+                        //
+                        // Everything below `body-touch-overlay` is unclickable
+                        // (#600), so both popups sit after it and take focus
+                        // back themselves instead of relying on its press path.
+                        if root.hint-items.length > 0 && root.hint-row >= 0 : Rectangle {
+                            // Stay inside the grid horizontally: at the right
+                            // edge the list slides left instead of being clipped.
+                            x: max(0px, min(root.hint-col * root.cell-w,
+                                parent.width - self.width));
+                            // The grid is clipped by `scroll-clip`, so "is there
+                            // room below" is measured against the visible
+                            // viewport, not the whole view: a prompt on the last
+                            // row has no room and the list flips above the cursor.
+                            y: (root.hint-row + 1) * root.cell-h + self.height
+                                    <= scroll-clip.height - 8px - scroll-clip.view-y
+                                ? (root.hint-row + 1) * root.cell-h
+                                : max(0px, root.hint-row * root.cell-h - self.height);
+                            width: max(140px, hint-list.preferred-width + 20px);
+                            height: root.hint-items.length * 22px + 8px;
+                            background: Theme.menu-bg;
+                            border-radius: Theme.radius-sm;
+                            border-width: 1px;
+                            border-color: Theme.border-strong;
+                            drop-shadow-blur: 12px;
+                            drop-shadow-color: #00000060;
+
+                            hint-list := VerticalLayout {
+                                padding: 4px;
+                                spacing: 0;
+                                for item[i] in root.hint-items : Rectangle {
+                                    height: 22px;
+                                    border-radius: 3px;
+                                    background: i == root.hint-selected ? Theme.accent : transparent;
+                                    hint-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.hint-selected = i;
+                                            root.accept-hint(i);
+                                            // Sits above the interaction layer that
+                                            // focuses the input on a press.
+                                            ime-input.focus();
+                                        }
+                                    }
+                                    Text {
+                                        x: 6px;
+                                        text: item;
+                                        color: i == root.hint-selected ? white : Theme.text-primary;
+                                        font-family: Theme.term-font-family;
+                                        font-size: Theme.fs-sm;
+                                        vertical-alignment: center;
+                                        height: 22px;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Password picker (Settings › Credentials) for the line
+                        // the shell just asked a password on. Same anchoring as
+                        // the completion popup, but the rows carry real secrets,
+                        // so a click is the only way one is sent: Enter still
+                        // goes to the shell untouched.
+                        if root.auth-prompt : Rectangle {
+                            x: max(0px, min(root.cursor-col * root.cell-w,
+                                parent.width - self.width));
+                            y: (root.cursor-row + 1) * root.cell-h + self.height
+                                    <= scroll-clip.height - 8px - scroll-clip.view-y
+                                ? (root.cursor-row + 1) * root.cell-h
+                                : max(0px, root.cursor-row * root.cell-h - self.height);
+                            width: 252px;
+                            height: auth-list.preferred-height;
+                            background: Theme.menu-bg;
+                            border-radius: Theme.radius-md;
+                            border-width: 1px;
+                            border-color: Theme.border-strong;
+                            drop-shadow-blur: 14px;
+                            drop-shadow-color: #00000066;
+
+                            auth-list := VerticalLayout {
+                                padding: 4px;
+                                spacing: 2px;
+                                Rectangle {
+                                    height: 20px;
+                                    Text {
+                                        x: 6px;
+                                        width: parent.width - 12px;
+                                        text: root.lang-en ? "Credentials" : "认证管理";
+                                        color: Theme.text-muted;
+                                        font-size: Theme.fs-xs;
+                                        vertical-alignment: center;
+                                        height: 20px;
+                                    }
+                                }
+                                if root.cred-choices.length > 0 : VerticalLayout {
+                                    spacing: 2px;
+                                    for choice in root.cred-choices : Rectangle {
+                                        height: 34px;
+                                        border-radius: Theme.radius-sm;
+                                        background: choice-ta.has-hover ? Theme.bg-hover : transparent;
+                                        choice-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.use-credential(choice.id);
+                                                // The picker sits above the interaction
+                                                // layer that normally takes focus on a
+                                                // press, so hand the keyboard back by hand
+                                                // or typing would stop working afterwards.
+                                                ime-input.focus();
+                                            }
+                                        }
+                                        Text {
+                                            x: 6px;
+                                            y: 5px;
+                                            width: parent.width - 12px;
+                                            text: choice.name;
+                                            color: Theme.text-primary;
+                                            font-size: Theme.fs-sm;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            x: 6px;
+                                            y: 18px;
+                                            width: parent.width - 12px;
+                                            text: choice.summary;
+                                            color: Theme.text-muted;
+                                            font-size: Theme.fs-xs;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                                // Nothing saved yet: the only useful action is
+                                // the page where credentials are added.
+                                if root.cred-choices.length == 0 : Rectangle {
+                                    height: 30px;
+                                    border-radius: Theme.radius-sm;
+                                    background: empty-ta.has-hover ? Theme.bg-hover : transparent;
+                                    empty-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.open-credentials(); }
+                                    }
+                                    Text {
+                                        x: 6px;
+                                        width: parent.width - 12px;
+                                        text: root.lang-en
+                                            ? "No saved passwords — open Credentials"
+                                            : "还没有保存的密码，点此打开认证管理";
+                                        color: Theme.text-secondary;
+                                        font-size: Theme.fs-xs;
+                                        vertical-alignment: center;
+                                        height: 30px;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+
                         // --- Right-click context menu ---------------------
                         ctx-menu := PopupWindow {
                             x: root.ctx-x;
@@ -1207,7 +1573,7 @@ export component TerminalView inherits Rectangle {
                             width: 132px;
                             height: 132px;
                             Rectangle {
-                                background: Theme.popup-bg;
+                                background: Theme.menu-bg;
                                 border-radius: Theme.radius-sm;
                                 border-width: 1px;
                                 border-color: Theme.border-strong;
@@ -1306,10 +1672,34 @@ export component TerminalView inherits Rectangle {
                     let act = root.match-shortcut(event.text, event.modifiers.control,
                         event.modifiers.meta, event.modifiers.alt, event.modifiers.shift,
                         root.is-alt-screen);
-                    // Hidden (inactive tab) views that still hold focus reject
-                    // the window-scoped actions so the window-level fallback
-                    // applies them to the visible session (#zoom, #zen).
-                    if (!root.visible && (act == "zen" || act == "fullscreen"
+                    // The completion popup owns ↑/↓/Tab/Esc while it is open, the
+                    // way an IDEA popup does. Everything else — including Enter,
+                    // which still runs the command as typed — goes to the shell.
+                    // The password picker only takes Esc: every other key still
+                    // belongs to the shell, so typing a password by hand is
+                    // never intercepted (and Enter never fills a saved one).
+                    if (root.auth-prompt && !event.modifiers.control && !event.modifiers.meta
+                            && !event.modifiers.alt && event.text == Key.Escape) {
+                        root.dismiss-auth();
+                        accept
+                    } else if (root.hint-items.length > 0
+                            && !event.modifiers.control && !event.modifiers.meta
+                            && !event.modifiers.alt
+                            && (event.text == Key.UpArrow || event.text == Key.DownArrow
+                                || event.text == Key.Tab || event.text == Key.Escape)) {
+                        if (event.text == Key.UpArrow) {
+                            root.hint-selected = max(0, root.hint-selected - 1);
+                        } else if (event.text == Key.DownArrow) {
+                            root.hint-selected = min(root.hint-items.length - 1,
+                                root.hint-selected + 1);
+                        } else if (event.text == Key.Tab) {
+                            root.accept-hint(root.hint-selected);
+                            root.hint-selected = 0;
+                        } else {
+                            root.dismiss-hint();
+                        }
+                        accept
+                    } else if (!root.visible && (act == "zen" || act == "fullscreen"
                             || act == "zoom-in" || act == "zoom-out" || act == "zoom-reset"
                             || act == "zoom-in-all" || act == "zoom-out-all"
                             || act == "zoom-reset-all")) {
@@ -1374,6 +1764,25 @@ export component TerminalView inherits Rectangle {
                             && event.modifiers.shift && event.text == Key.Insert) {
                         root.paste-from-clipboard();
                         ime-input.focus();
+                    // ── macOS ⌘ cursor jumps ───────────────────────────────
+                    // ⌘←/⌘→ are the line-start / line-end gesture. Send Home
+                    // and End themselves and let Rust encode them from the
+                    // session's terminfo (khome/kend), so the program gets
+                    // exactly the sequence its terminal description names.
+                    // ⌘⌫ kills back to the start of the line: readline's
+                    // Ctrl+U (zsh/bash emacs mode, vim insert mode).
+                    } else if (Theme.is-mac && event.modifiers.control
+                            && !event.modifiers.meta && !event.modifiers.alt
+                            && !event.modifiers.shift
+                            && (event.text == Key.LeftArrow || event.text == Key.RightArrow)) {
+                        root.send-key(event.text == Key.LeftArrow ? Key.Home : Key.End,
+                                      false, false, false);
+                        accept
+                    } else if (Theme.is-mac && event.modifiers.control
+                            && !event.modifiers.meta && !event.modifiers.alt
+                            && !event.modifiers.shift && !root.is-alt-screen
+                            && event.text == Key.Backspace) {
+                        root.send-key("u", true, false, false);
                         accept
                     // ── macOS: swallow any other ⌘ combo (control == Cmd here) so it
                     // isn't typed into the shell as a literal character. ──
@@ -1684,9 +2093,13 @@ export component TerminalView inherits Rectangle {
 
             // Outside-click backdrop: covers the terminal above so clicking
             // anywhere out of an open popup dismisses it.
-            if root.quick-open || root.history-open : TouchArea {
+            if root.quick-open || root.history-open || root.picker-open : TouchArea {
                 x: 0; y: -2000px; width: parent.width; height: 2000px;
-                clicked => { root.quick-open = false; root.history-open = false; }
+                clicked => {
+                    root.quick-open = false;
+                    root.history-open = false;
+                    if (root.picker-open) { root.close-picker(); }
+                }
             }
 
             HorizontalLayout {
@@ -1771,7 +2184,9 @@ export component TerminalView inherits Rectangle {
                                 root.history-cursor = -1;
                                 root.quick-open = false;
                                 root.history-autocomplete = self.text != "";
-                                root.search-history(self.text);
+                                // Live suggestions merge $PATH commands with the
+                                // matching history — WindTerm's OneKey (#583).
+                                root.search-history(self.text, true);
                                 root.history-open = root.history-autocomplete;
                                 // Oldest→newest list: default-select the newest match.
                                 root.history-selected = root.history-view.length > 0
@@ -1904,6 +2319,24 @@ export component TerminalView inherits Rectangle {
                            font-size: Theme.fs-md; horizontal-alignment: center; vertical-alignment: center; }
                 }
 
+                // Remote path picker (#251): insert a path from the session's
+                // folders into the command input.
+                Rectangle {
+                    width: 28px;
+                    border-radius: Theme.radius-sm;
+                    background: pick-ta.has-hover || root.picker-open ? Theme.bg-hover : Theme.bg-elevated;
+                    pick-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.quick-open = false;
+                            root.history-open = false;
+                            root.pick-remote-path();
+                        }
+                    }
+                    Text { text: "\u{E2C7}"; font-family: "Material Icons"; color: Theme.text-secondary;
+                           font-size: Theme.fs-md; horizontal-alignment: center; vertical-alignment: center; }
+                }
+
                 // Send-to-all toggle.
                 Rectangle {
                     width: all-row.preferred-width + 14px;
@@ -1941,6 +2374,142 @@ export component TerminalView inherits Rectangle {
                         alignment: center;
                         Text { text: @tr("Send"); color: #ffffff; font-size: Theme.fs-sm;
                                vertical-alignment: center; }
+                    }
+                }
+            }
+
+            // --- Remote path picker (opens upward) (#251) --------------------
+            if root.picker-open : Rectangle {
+                x: 8px;
+                width: 420px;
+                height: min(320px, picker-body.preferred-height + 8px);
+                y: -self.height - 2px;
+                background: Theme.popup-bg;
+                border-radius: Theme.radius-md;
+                border-width: 1px;
+                border-color: Theme.border-strong;
+                drop-shadow-blur: 16px;
+                drop-shadow-color: #00000070;
+                TouchArea {}  // swallow clicks
+                picker-body := VerticalLayout {
+                    padding: 6px;
+                    spacing: 4px;
+                    // Header: current folder, up one level, use it, close.
+                    HorizontalLayout {
+                        spacing: 6px;
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        Text {
+                            text: root.picker-path;
+                            color: Theme.text-secondary;
+                            font-size: Theme.fs-xs;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        Rectangle {
+                            width: pick-up-row.preferred-width + 12px;
+                            border-radius: Theme.radius-sm;
+                            background: pick-up-ta.has-hover ? Theme.bg-hover : transparent;
+                            pick-up-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.pick-remote-entry("..", true); }
+                            }
+                            pick-up-row := Text {
+                                text: @tr("Up");
+                                color: Theme.text-primary;
+                                font-size: Theme.fs-xs;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Rectangle {
+                            width: pick-use-row.preferred-width + 12px;
+                            border-radius: Theme.radius-sm;
+                            background: pick-use-ta.has-hover ? Theme.bg-hover : transparent;
+                            pick-use-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.pick-remote-entry(root.picker-path, false); }
+                            }
+                            pick-use-row := Text {
+                                text: @tr("Use this folder");
+                                color: Theme.text-primary;
+                                font-size: Theme.fs-xs;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Rectangle {
+                            width: 22px;
+                            border-radius: Theme.radius-sm;
+                            background: pick-close-ta.has-hover ? Theme.bg-hover : transparent;
+                            pick-close-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.close-picker(); }
+                            }
+                            Text {
+                                text: "\u{E5CD}";
+                                font-family: "Material Icons";
+                                color: Theme.text-secondary;
+                                font-size: Theme.fs-sm;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    if root.picker-loading : Text {
+                        text: @tr("Loading...");
+                        color: Theme.text-muted;
+                        font-size: Theme.fs-xs;
+                        height: 28px;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                    if !root.picker-loading && root.picker-message != "" : Text {
+                        text: root.picker-message;
+                        color: Theme.text-muted;
+                        font-size: Theme.fs-xs;
+                        height: 28px;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    if root.picker-entries.length > 0 : Flickable {
+                        vertical-stretch: 1;
+                        content-width: self.width;
+                        content-height: max(self.height, picker-list.preferred-height);
+                        picker-list := VerticalLayout {
+                            alignment: start;
+                            for entry in root.picker-entries : Rectangle {
+                                height: 28px;
+                                border-radius: Theme.radius-sm;
+                                background: picker-row-ta.has-hover ? Theme.bg-hover : transparent;
+                                picker-row-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.pick-remote-entry(entry.full-path, entry.is-dir); }
+                                }
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 6px;
+                                    Text {
+                                        text: entry.is-dir ? "\u{E2C7}" : "\u{E8A5}";
+                                        font-family: "Material Icons";
+                                        color: Theme.text-secondary;
+                                        font-size: Theme.fs-sm;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: entry.is-dir ? entry.name + "/" : entry.name;
+                                        color: Theme.text-primary;
+                                        font-size: Theme.fs-sm;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2010,7 +2579,7 @@ export component TerminalView inherits Rectangle {
                                     x: gmx; y: gmy; width: 150px;
                                     height: (q.orig-index == -1 ? 3 : 2) * 30px + 9px;
                                     Rectangle {
-                                        background: Theme.popup-bg; border-radius: Theme.radius-sm;
+                                        background: Theme.menu-bg; border-radius: Theme.radius-sm;
                                         border-width: 1px; border-color: Theme.border-strong;
                                         drop-shadow-blur: 10px; drop-shadow-color: #00000050;
                                         VerticalLayout {
@@ -2022,11 +2591,11 @@ export component TerminalView inherits Rectangle {
                                                     Text { text: "\u{E3C9}"; font-family: "Material Icons"; color: Theme.text-secondary; font-size: Theme.fs-sm; vertical-alignment: center; }
                                                     Text { text: @tr("Rename group"); color: Theme.text-primary; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } } }
                                             if q.orig-index == -1 : Rectangle { height: 30px; border-radius: Theme.radius-sm;
-                                                background: pg-del-ta.has-hover ? #cc333320 : transparent;
+                                                background: pg-del-ta.has-hover ? Theme.danger.with-alpha(0.16) : transparent;
                                                 pg-del-ta := TouchArea { mouse-cursor: pointer; clicked => { root.delete-quick-group(q.group); } }
                                                 HorizontalLayout { padding-left: 10px; spacing: 8px;
-                                                    Text { text: "\u{E872}"; font-family: "Material Icons"; color: #cc3333; font-size: Theme.fs-sm; vertical-alignment: center; }
-                                                    Text { text: @tr("Delete group"); color: #cc3333; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } } }
+                                                    Text { text: "\u{E872}"; font-family: "Material Icons"; color: Theme.danger; font-size: Theme.fs-sm; vertical-alignment: center; }
+                                                    Text { text: @tr("Delete group"); color: Theme.danger; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } } }
                                             Rectangle { height: 30px; border-radius: Theme.radius-sm;
                                                 background: pg-new-ta.has-hover ? Theme.bg-hover : transparent;
                                                 pg-new-ta := TouchArea { mouse-cursor: pointer; clicked => { root.new-quick-group(); } }
@@ -2085,7 +2654,7 @@ export component TerminalView inherits Rectangle {
                                     x: ctx-x; y: ctx-y; width: 160px;
                                     height: qpop-ctx-vl.preferred-height;
                                     Rectangle {
-                                        background: Theme.popup-bg; border-radius: Theme.radius-sm;
+                                        background: Theme.menu-bg; border-radius: Theme.radius-sm;
                                         border-width: 1px; border-color: Theme.border-strong;
                                         drop-shadow-blur: 10px; drop-shadow-color: #00000050;
                                         qpop-ctx-vl := VerticalLayout {
@@ -2103,11 +2672,11 @@ export component TerminalView inherits Rectangle {
                                                     Text { text: "\u{E14D}"; font-family: "Material Icons"; color: Theme.text-secondary; font-size: Theme.fs-sm; vertical-alignment: center; }
                                                     Text { text: @tr("Duplicate"); color: Theme.text-primary; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } } }
                                             Rectangle { height: 28px; border-radius: Theme.radius-sm;
-                                                background: pi-del-ta.has-hover ? #cc333320 : transparent;
+                                                background: pi-del-ta.has-hover ? Theme.danger.with-alpha(0.16) : transparent;
                                                 pi-del-ta := TouchArea { mouse-cursor: pointer; clicked => { root.delete-quick-command(q.orig-index); } }
                                                 HorizontalLayout { padding-left: 10px; spacing: 8px;
-                                                    Text { text: "\u{E872}"; font-family: "Material Icons"; color: #cc3333; font-size: Theme.fs-sm; vertical-alignment: center; }
-                                                    Text { text: @tr("Delete"); color: #cc3333; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } } }
+                                                    Text { text: "\u{E872}"; font-family: "Material Icons"; color: Theme.danger; font-size: Theme.fs-sm; vertical-alignment: center; }
+                                                    Text { text: @tr("Delete"); color: Theme.danger; font-size: Theme.fs-md; vertical-alignment: center; horizontal-stretch: 1; } } }
                                             Rectangle { height: 1px; background: Theme.border-subtle; }
                                             HorizontalLayout { padding-left: 10px; padding-top: 2px; spacing: 6px;
                                                 Text { text: "\u{E2C7}"; font-family: "Material Icons"; color: Theme.text-muted; font-size: Theme.fs-xs; vertical-alignment: center; }
@@ -2258,6 +2827,15 @@ export component TerminalView inherits Rectangle {
                             }
                             HorizontalLayout {
                                 padding-left: 8px; padding-right: 4px; spacing: 1px;
+                                // $PATH commands are marked so a row that was never
+                                // in the history is not mistaken for one (#583).
+                                if (idx < root.history-is-command.length) && root.history-is-command[idx] : Text {
+                                    text: "\u{E86F}"; // code/terminal — installed command
+                                    font-family: "Material Icons";
+                                    color: Theme.text-muted;
+                                    font-size: Theme.fs-xs;
+                                    vertical-alignment: center;
+                                }
                                 Text {
                                     text: idx < root.history-preview.length ? root.history-preview[idx] : h;
                                     color: Theme.text-secondary;
@@ -2297,8 +2875,10 @@ export component TerminalView inherits Rectangle {
                                            color: Theme.text-secondary; font-size: Theme.fs-sm;
                                            horizontal-alignment: center; vertical-alignment: center; }
                                 }
-                                // Delete (×) — remove this entry.
-                                Rectangle {
+                                // Delete (×) — remove this entry. Only history
+                                // rows can be deleted; a $PATH command is not
+                                // ours to forget (#583).
+                                if !((idx < root.history-is-command.length) && root.history-is-command[idx]) : Rectangle {
                                     width: 24px; y: (parent.height - self.height) / 2; height: 24px;
                                     border-radius: Theme.radius-sm;
                                     background: hdel.has-hover ? Theme.danger.with-alpha(0.18) : transparent;
@@ -2355,7 +2935,7 @@ export component TerminalView inherits Rectangle {
                                     // detected" (#349 / #343).
                                     init => { root.history-search-focus-pending = true; }
                                     edited => {
-                                        root.search-history(self.text);
+                                        root.search-history(self.text, false);
                                         root.history-selected = root.history-view.length > 0 ? root.history-view.length - 1 : 0;
                                         h-flick.scroll-to-newest();
                                     }
@@ -2464,13 +3044,17 @@ export component TerminalView inherits Rectangle {
         }
 
         // --- SFTP panel — positioned on the docked edge ---------------------
-        if root.sftp-available : SftpPanel {
+        if root.sftp-available && !root.sftp-external : SftpPanel {
             x: root.sftp-dock == "right"  ? parent.width - parent.sf-w : 0px;
             y: root.sftp-dock == "bottom" ? parent.height - parent.sf-h : 0px;
             width:  root.sftp-horizontal ? parent.sf-w : parent.width;
             height: root.sftp-horizontal ? parent.height : parent.sf-h;
             show-tree: !root.sftp-horizontal;   // hide the tree when narrow (vertical)
+            side-docked: root.sftp-horizontal;  // left/right dock: compact icon upload style (#616)
             tree-width: root.sftp-tree-width;
+            window-width: root.window-width;
+            show-resource-expand: root.show-resource-expand;
+            expand-resource() => { root.expand-resource(); }
             persist-tree-width(width) => { root.persist-sftp-tree-width(width); }
             show-type: root.sftp-show-type;
             show-size: root.sftp-show-size;
@@ -2496,6 +3080,9 @@ export component TerminalView inherits Rectangle {
             current-tab-id: root.tab-id;
             current-path:  root.sftp-path;
             entries:       root.sftp-entries;
+            filter:        root.sftp-filter;
+            suggestions:   root.sftp-suggestions;
+            local-suggestions: root.sftp-local-suggestions;
             status:        root.sftp-status;
             loading:       root.sftp-loading;
             tree-nodes:    root.sftp-tree-nodes;
@@ -2531,6 +3118,7 @@ export component TerminalView inherits Rectangle {
             tree-expand(path)   => { root.sftp-tree-expand(path); }
             delete(path)        => { root.sftp-delete(path); }
             toggle-select(i)    => { root.sftp-toggle-select(i); }
+            check-all(on)       => { root.sftp-check-all(on); }
             select-range(a, b)  => { root.sftp-select-range(a, b); }
             bookmarks: root.sftp-bookmarks;
             recent: root.sftp-recent;
@@ -2544,10 +3132,15 @@ export component TerminalView inherits Rectangle {
             delete-selected()   => { root.sftp-delete-selected(); }
             copy-to-target(path, target) => { root.sftp-copy-to-target(path, target); }
             copy-selected-to-target(target) => { root.sftp-copy-selected-to-target(target); }
+            move-into(path, dir) => { root.sftp-move-into(path, dir); }
+            move-selected-into(dir) => { root.sftp-move-selected-into(dir); }
+            copy-remote(path)   => { root.sftp-copy-remote(path); }
+            copy-remote-selected() => { root.sftp-copy-remote-selected(); }
             view(path)          => { root.sftp-view(path); }
             edit(path)          => { root.sftp-edit(path); }
             open-external(path) => { root.sftp-open-external(path); }
             edit-external(path) => { root.sftp-edit-external(path); }
+            open-with(path, edit) => { root.sftp-open-with(path, edit); }
             sort-request(key)   => { root.sftp-sort-request(key); }
             clear-sort()        => { root.sftp-clear-sort(); }
             tunnel-add(name, kind, bind, bind-port, host, host-port, save, auto-start) => {
@@ -2587,6 +3180,9 @@ export component TerminalView inherits Rectangle {
             local-toggle-hidden() => { root.sftp-local-toggle-hidden(); }
             local-sort(column) => { root.sftp-local-sort(column); }
             local-set-filter(text) => { root.sftp-local-set-filter(text); }
+            set-filter(text)      => { root.sftp-set-filter(text); }
+            complete-path(text)   => { root.sftp-complete-path(text); }
+            local-complete-path(text) => { root.sftp-local-complete-path(text); }
             local-remove-recent(path) => { root.sftp-local-remove-recent(path); }
             local-move-bookmark(path, delta) => { root.sftp-local-move-bookmark(path, delta); }
             local-reveal() => { root.sftp-local-reveal(); }
@@ -2597,6 +3193,7 @@ export component TerminalView inherits Rectangle {
             local-refresh()        => { root.sftp-local-refresh(); }
             local-open(path)       => { root.sftp-local-open(path); }
             local-toggle-select(i) => { root.sftp-local-toggle-select(i); }
+            local-check-all(on)    => { root.sftp-local-check-all(on); }
             local-select-range(a, b) => { root.sftp-local-select-range(a, b); }
             local-copy-path(path)  => { root.sftp-local-copy-path(path); }
             local-upload(path)     => { root.sftp-local-upload(path); }
@@ -2633,7 +3230,7 @@ export component TerminalView inherits Rectangle {
 
         // Collapsed → a ToolStrip icon bar at the docked edge (M5), filling the
         // 36px slot the panel shrank to; click the icon to re-expand.
-        if root.sftp-collapsed : ToolStrip {
+        if root.sftp-collapsed && !root.sftp-external : ToolStrip {
             x: root.sftp-dock == "right"  ? parent.width - parent.sf-w : 0px;
             y: root.sftp-dock == "bottom" ? parent.height - parent.sf-h : 0px;
             width:  root.sftp-horizontal ? parent.sf-w : parent.width;

@@ -153,6 +153,17 @@ pub enum AuthMethod {
     #[serde(rename = "keyboard-interactive")]
     KeyboardInteractive,
     Key,
+    /// Keys held by a running SSH agent — Bitwarden, 1Password, KeePassXC,
+    /// the OpenSSH agent (#528). Nothing secret is stored in the session.
+    Agent,
+}
+
+impl Default for AuthMethod {
+    /// What a config file from before this field existed meant: those sessions
+    /// had nothing but a password.
+    fn default() -> Self {
+        Self::Password
+    }
 }
 
 impl AuthMethod {
@@ -161,6 +172,7 @@ impl AuthMethod {
             AuthMethod::Password => "password",
             AuthMethod::KeyboardInteractive => "keyboard-interactive",
             AuthMethod::Key => "key",
+            AuthMethod::Agent => "agent",
         }
     }
 
@@ -168,6 +180,7 @@ impl AuthMethod {
         match s {
             "keyboard-interactive" | "keyboard" | "interactive" => AuthMethod::KeyboardInteractive,
             "key" => AuthMethod::Key,
+            "agent" => AuthMethod::Agent,
             _ => AuthMethod::Password,
         }
     }
@@ -181,6 +194,9 @@ pub struct Session {
     pub host: String,
     pub port: u16,
     pub user: String,
+    /// Absent in configs written before this field existed: those sessions had
+    /// nothing but a password, which is what `Password` means.
+    #[serde(default)]
     pub auth: AuthMethod,
     #[serde(default)]
     pub password: Secret,
@@ -188,6 +204,12 @@ pub struct Session {
     pub private_key_path: String,
     #[serde(default)]
     pub private_key_inline: Secret,
+    /// Saved credential this SSH session logs in with (#526). When set, the
+    /// user / auth / password / key fields above mirror that credential: the
+    /// store fills them in on load and whenever the credential changes, and
+    /// leaves the secrets out of the session on disk. Empty = own login.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub credential_id: String,
     /// Optional outbound proxy, e.g. "socks5://127.0.0.1:1080" or
     /// "http://user:pass@host:8080". Empty = use $ALL_PROXY, else direct.
     #[serde(default)]
@@ -210,12 +232,26 @@ pub struct Session {
     /// is unaffected. Absent in older configs → true, preserving behaviour.
     #[serde(default = "default_true")]
     pub mcp_access: bool,
+    /// Forward remote X11 connections back to a local X server for this SSH session.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub x11_forwarding_enabled: bool,
+    /// Optional local X11 `DISPLAY` override (e.g. `:0.0` or `localhost:0.0`); empty uses `$DISPLAY`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub x11_display: String,
+    /// Optional `.Xauthority` file path override; empty uses `$XAUTHORITY` / `~/.Xauthority`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub x11_xauthority: String,
     #[serde(default)]
     pub last_used: Option<String>,
     /// Optional folder/group name to organize sessions in the list (#41).
     /// Empty = ungrouped. Sessions are grouped by this in Quick Connect.
     #[serde(default)]
     pub group: String,
+    /// Label colour shown on this session's Quick Connect row (#561), as a
+    /// lowercase `#rrggbb`. Empty = no colour of its own (the row then follows
+    /// its group's colour, if any).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub color: String,
 
     // --- Transport ----------------------------------------------------------
     /// SSH (default), Serial, or Telnet. Absent in old config files → Ssh.
@@ -266,6 +302,10 @@ pub struct Session {
     /// handed to the system RDP client.
     #[serde(default)]
     pub rdp_domain: String,
+    /// Open this RDP session in the system's native client (`mstsc` on Windows,
+    /// FreeRDP on Linux/macOS) instead of the built-in IronRDP tab.
+    #[serde(default)]
+    pub rdp_use_system_client: bool,
     /// Ask the system client to start the desktop full screen. It then uses the
     /// local monitor resolution, which keeps the image pixel-exact; the size
     /// below is only used when this is false.
@@ -405,6 +445,65 @@ fn default_true() -> bool {
     true
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[cfg(test)]
+mod x11_config_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_json_without_x11_fields_deserializes_with_defaults() {
+        let mut value = serde_json::to_value(Session::new_empty()).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("x11_forwarding_enabled");
+        obj.remove("x11_display");
+        obj.remove("x11_xauthority");
+
+        let restored: Session = serde_json::from_value(value).unwrap();
+        assert!(!restored.x11_forwarding_enabled);
+        assert!(restored.x11_display.is_empty());
+        assert!(restored.x11_xauthority.is_empty());
+    }
+
+    #[test]
+    fn default_x11_fields_are_omitted_and_non_default_values_round_trip() {
+        let default_json = serde_json::to_value(Session::new_empty()).unwrap();
+        let default_obj = default_json.as_object().unwrap();
+        assert!(!default_obj.contains_key("x11_forwarding_enabled"));
+        assert!(!default_obj.contains_key("x11_display"));
+        assert!(!default_obj.contains_key("x11_xauthority"));
+
+        let mut custom = Session::new_empty();
+        custom.x11_forwarding_enabled = true;
+        custom.x11_display = ":0.0".to_string();
+        custom.x11_xauthority = "/tmp/.Xauthority".to_string();
+
+        let serialized = serde_json::to_value(&custom).unwrap();
+        let restored: Session = serde_json::from_value(serialized).unwrap();
+        assert!(restored.x11_forwarding_enabled);
+        assert_eq!(restored.x11_display, ":0.0");
+        assert_eq!(restored.x11_xauthority, "/tmp/.Xauthority");
+    }
+}
+
+#[cfg(test)]
+mod auth_config_tests {
+    use super::*;
+
+    /// A config written before `auth` existed must still load, and it must load
+    /// as a password login: that is what every session had back then.
+    #[test]
+    fn a_session_without_an_auth_field_logs_in_with_a_password() {
+        let mut value = serde_json::to_value(Session::new_empty()).unwrap();
+        value.as_object_mut().unwrap().remove("auth");
+
+        let restored: Session = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.auth, AuthMethod::Password);
+    }
+}
+
 #[cfg(test)]
 mod session_log_mode_tests {
     use super::*;
@@ -496,13 +595,18 @@ impl Session {
             password: Secret::default(),
             private_key_path: String::new(),
             private_key_inline: Secret::default(),
+            credential_id: String::new(),
             proxy: String::new(),
             jump_session_id: String::new(),
             jump_session_ids: Vec::new(),
             allow_secret_reveal: false,
             mcp_access: true,
+            x11_forwarding_enabled: false,
+            x11_display: String::new(),
+            x11_xauthority: String::new(),
             last_used: None,
             group: String::new(),
+            color: String::new(),
             kind: SessionKind::Ssh,
             local_distribution: String::new(),
             local_working_dir: String::new(),
@@ -516,6 +620,7 @@ impl Session {
             parity: default_parity(),
             flow_control: default_flow(),
             rdp_domain: String::new(),
+            rdp_use_system_client: false,
             rdp_fullscreen: false,
             rdp_width: default_rdp_width(),
             rdp_height: default_rdp_height(),

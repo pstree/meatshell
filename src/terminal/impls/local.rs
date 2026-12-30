@@ -218,6 +218,19 @@ async fn run_local(
         }
     }
     cmd.env("TERM", session.effective_term_type());
+    // macOS GUI bundles start with no locale environment, so the shell falls
+    // back to the C locale: zsh then treats every UTF-8 byte as its own
+    // character and paints Chinese input as `<0082>`-style mojibake plus a
+    // wrong cursor column (#630). Hand the shell a UTF-8 CTYPE only when
+    // nothing is inherited — an LANG/LC_* exported from ~/.zshrc still wins,
+    // because that runs after this.
+    if let Some(locale) = shell_fallback_ctype(
+        std::env::var("LANG").ok().as_deref(),
+        std::env::var("LC_ALL").ok().as_deref(),
+        std::env::var("LC_CTYPE").ok().as_deref(),
+    ) {
+        cmd.env("LC_CTYPE", locale);
+    }
 
     let child = pair
         .slave
@@ -270,10 +283,27 @@ async fn run_local(
         });
     }
 
+    let mut interrupt_epoch = 0u64;
     while let Some(cmd) = commands.recv().await {
         match cmd {
             SessionCommand::RawInput(bytes) => {
                 tracing::debug!("local pty write len={} bytes", bytes.len());
+                let is_interrupt = crate::ssh::input_contains_interrupt(&bytes);
+                let mut guard = writer.lock().unwrap();
+                if guard.write_all(&bytes).and_then(|_| guard.flush()).is_err() {
+                    let _ = events.send(SessionEvent::Closed(t("写入失败", "write failed").into()));
+                    break;
+                }
+                if is_interrupt {
+                    interrupt_epoch = interrupt_epoch.saturating_add(1);
+                    let _ = events.send(SessionEvent::InterruptEpoch(interrupt_epoch));
+                }
+            }
+            SessionCommand::TerminalReply { bytes, epoch } => {
+                if !crate::ssh::should_forward_terminal_reply(epoch, interrupt_epoch) {
+                    continue;
+                }
+                tracing::debug!("local pty terminal reply len={} bytes", bytes.len());
                 let mut guard = writer.lock().unwrap();
                 if guard.write_all(&bytes).and_then(|_| guard.flush()).is_err() {
                     let _ = events.send(SessionEvent::Closed(t("写入失败", "write failed").into()));
@@ -292,7 +322,8 @@ async fn run_local(
             | SessionCommand::StopTunnel(_)
             | SessionCommand::StartTunnel(_)
             | SessionCommand::DeleteTunnel(_)
-            | SessionCommand::SetResourceMonitoring(_) => {}
+            | SessionCommand::SetResourceMonitoring(_)
+            | SessionCommand::SetProcessDetail(_) => {}
             SessionCommand::KillProcess { reply, .. } => {
                 let _ = reply.send(crate::ssh::ProcessKillResult {
                     success: false,
@@ -405,39 +436,8 @@ pub(crate) fn pwsh_shell_args() -> Vec<String> {
     ]
 }
 
-/// Split a user-typed argument line (#538) into arguments: whitespace
-/// separates, `"…"` or `'…'` group (quotes removed), and backslashes are
-/// literal so Windows paths need no escaping.
-pub(crate) fn split_args(line: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_word = false;
-    let mut quote: Option<char> = None;
-    for c in line.chars() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => cur.push(c),
-            None if c == '"' || c == '\'' => {
-                quote = Some(c);
-                in_word = true;
-            }
-            None if c.is_whitespace() => {
-                if in_word {
-                    out.push(std::mem::take(&mut cur));
-                    in_word = false;
-                }
-            }
-            None => {
-                cur.push(c);
-                in_word = true;
-            }
-        }
-    }
-    if in_word {
-        out.push(cur);
-    }
-    out
-}
+/// Split a user-typed argument line (#538); shared with the headless build.
+pub(crate) use super::args::split_args;
 
 /// Host folder for a local shell to start in: blank means the default, and a
 /// leading `~` is the user's home folder.
@@ -736,5 +736,36 @@ mod tests {
         assert!(WSL_LOGIN_SHELL.contains("getent passwd"));
         assert!(WSL_LOGIN_SHELL.contains("exec \"$shell\" -l"));
         assert!(!WSL_LOGIN_SHELL.contains("fish"));
+    }
+}
+
+/// UTF-8 `LC_CTYPE` for a local shell spawned with no locale env at all.
+fn shell_fallback_ctype(
+    lang: Option<&str>,
+    lc_all: Option<&str>,
+    lc_ctype: Option<&str>,
+) -> Option<&'static str> {
+    let inherited = [lang, lc_all, lc_ctype]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.trim().is_empty());
+    (!inherited).then_some("en_US.UTF-8")
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use super::shell_fallback_ctype;
+
+    #[test]
+    fn shell_gets_utf8_ctype_only_without_an_inherited_locale() {
+        assert_eq!(shell_fallback_ctype(None, None, None), Some("en_US.UTF-8"));
+        assert_eq!(
+            shell_fallback_ctype(Some(""), Some("  "), None),
+            Some("en_US.UTF-8")
+        );
+        assert_eq!(shell_fallback_ctype(Some("zh_CN.UTF-8"), None, None), None);
+        assert_eq!(shell_fallback_ctype(None, None, Some("UTF-8")), None);
+        // An explicit C locale is the user's choice, not ours to override.
+        assert_eq!(shell_fallback_ctype(None, Some("C"), None), None);
     }
 }

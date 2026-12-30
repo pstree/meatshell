@@ -67,6 +67,9 @@ pub struct WindowState {
     pub dock_stacks: Rc<RefCell<DockStacks>>,
     pub tabs_model: Rc<slint::VecModel<TabInfo>>,
     pub terminals_model: Rc<slint::VecModel<TerminalState>>,
+    /// RDP clients started from this window's tabs (#558). Closing the window
+    /// drops this host, which hangs every desktop client up.
+    pub(super) rdp: Arc<Mutex<super::rdp_tabs::RdpHost>>,
     pub panes_model: Rc<slint::VecModel<PaneInfo>>,
     pub splitters_model: Rc<slint::VecModel<SplitterInfo>>,
     /// Repeated Slint timers owned by this window (e.g. the 1 Hz system
@@ -74,6 +77,10 @@ pub struct WindowState {
     /// otherwise they keep firing for the whole process lifetime.
     pub timers: Rc<RefCell<Vec<slint::Timer>>>,
     pub(super) transfer_speeds: Rc<super::transfer_speeds::TransferSpeeds>,
+    /// Transfer id → row index in the window's `transfers` VecModel, so the
+    /// high-frequency SftpTransfer upserts stay O(1) with folder batches that
+    /// contain thousands of rows. UI-thread only, same lifecycle as the model.
+    pub(super) transfer_row_index: Rc<RefCell<HashMap<String, usize>>>,
     pub content_size: Rc<Cell<(f32, f32)>>,
     /// Strong handles: both windows start hidden, and the Slint backend only
     /// keeps a component alive while its window is visible — without these

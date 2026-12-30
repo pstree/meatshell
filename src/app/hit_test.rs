@@ -106,8 +106,14 @@ pub(super) fn terminal_wheel_hit(
     }
 
     let sftp_dock = win.get_sftp_dock().to_string();
+    // A folded SFTP strip merged into the resource panel's strip lives outside
+    // the pane, so the terminal itself loses no width for it (#616).
+    let sftp_strip_external = matches!(
+        super::panes::sftp_merge_state(win),
+        Some((edge, true)) if edge == sftp_dock
+    );
     let sftp_take = if term_state.sftp_collapsed {
-        36.0
+        if sftp_strip_external { 0.0 } else { 36.0 }
     } else if sftp_dock == "left" || sftp_dock == "right" {
         side_sftp_width(term_state.sftp_panel_width) + 4.0
     } else {
@@ -234,8 +240,14 @@ pub(super) fn app_content_area(win: &AppWindow) -> LogicalRect {
     }
 
     let side_dock = win.get_sidebar_dock().to_string();
+    // An expanded SFTP panel taking over the collapsed resource panel's column
+    // removes that 36px strip band (#616).
+    let sftp_took_over = matches!(
+        super::panes::sftp_merge_state(win),
+        Some((edge, false)) if edge == side_dock
+    );
     let side_take = if win.get_sidebar_collapsed() {
-        36.0
+        if sftp_took_over { 0.0 } else { 36.0 }
     } else if side_dock == "left" || side_dock == "right" {
         win.get_sidebar_width() + 4.0
     } else {
@@ -286,7 +298,10 @@ pub(super) fn active_terminal_panel_rects(
         return None;
     }
 
-    let area = app_content_area(win);
+    let mut area = app_content_area(win);
+    // The panes live in the central card, inset from the central rect (#560).
+    area.x += win.get_central_inset_left();
+    area.y += win.get_central_inset_top();
     let panes = win.get_panes();
     let pane = (0..panes.row_count())
         .filter_map(|i| panes.row_data(i))
@@ -363,10 +378,11 @@ pub(super) fn active_sftp_local_pane_rect(win: &AppWindow) -> Option<(String, Lo
         h: panel_h,
     };
 
-    // SftpPanel: toolbar (62px in the two-row compact layout), content, 18px
-    // status bar. The split view hides the tree, so the compact threshold is
-    // the bare 560px.
-    let toolbar = if panel.w < 560.0 { 62.0 } else { 34.0 };
+    // SftpPanel: toolbar, content, 18px status bar. The split view always uses
+    // the single 34px toolbar row (the split toggle and checked-count actions
+    // hug its right edge) because the remote path bar and its controls move
+    // down into the right pane, next to the local pane's own path bar.
+    let toolbar = 34.0;
     let content_h = (panel.h - toolbar - 18.0).max(0.0);
     // Mirrors `local-w` in ui/sftp_panel.slint: the dragged width, else the
     // remembered share, else an even split.

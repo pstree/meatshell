@@ -11,6 +11,9 @@ enum TerminalQuery {
     Status,
     CursorPosition { private: bool },
     PrimaryDeviceAttributes,
+    /// XTQMODKEYS `CSI ? 4 m`: the program asks for the modifyOtherKeys level,
+    /// answered with the XTMODKEYS form `CSI > 4 ; n m`.
+    ModifyOtherKeys,
 }
 
 /// Char indices where `q` (already ASCII-lowercased) starts in `line`,
@@ -37,8 +40,57 @@ fn terminal_query(sequence: &[u8]) -> Option<TerminalQuery> {
         b"\x1b[6n" => Some(TerminalQuery::CursorPosition { private: false }),
         b"\x1b[?6n" => Some(TerminalQuery::CursorPosition { private: true }),
         b"\x1b[c" | b"\x1b[0c" => Some(TerminalQuery::PrimaryDeviceAttributes),
+        b"\x1b[?4m" => Some(TerminalQuery::ModifyOtherKeys),
         _ => None,
     }
+}
+
+/// XTMODKEYS `CSI > 4 ; n m` (modifyOtherKeys): the level to store. `CSI > 4 m`
+/// and `CSI > 4 n` reset it to 0; other resources and malformed sequences
+/// return `None`.
+fn modify_other_keys_mode(sequence: &[u8]) -> Option<u8> {
+    let body = sequence.strip_prefix(b"\x1b[>")?;
+    let (&last, params) = body.split_last()?;
+    let mut parts = params.split(|&byte| byte == b';');
+    if parts.next()? != b"4" {
+        return None;
+    }
+    match last {
+        b'm' => match parts.next() {
+            None => Some(0),
+            Some(value) if !value.is_empty() && value.iter().all(|b| b.is_ascii_digit()) => {
+                let value = std::str::from_utf8(value).ok()?.parse::<u8>().ok()?;
+                Some(value.min(2))
+            }
+            _ => None,
+        },
+        b'n' => Some(0),
+        _ => None,
+    }
+}
+
+/// DECSET/DECRST ?1004 (focus reporting) carried by a completed CSI sequence.
+/// Handles combined mode lists (`CSI ? 1 ; 1004 h`) and ignores unrelated
+/// sequences. Returns the mode to store, or `None` when this CSI doesn't
+/// mention 1004.
+fn focus_reporting_mode(sequence: &[u8]) -> Option<bool> {
+    let body = sequence.strip_prefix(b"\x1b[?")?;
+    let (&last, params) = body.split_last()?;
+    let enable = match last {
+        b'h' => true,
+        b'l' => false,
+        _ => return None,
+    };
+    let mut mentioned = false;
+    for part in params.split(|&b| b == b';') {
+        if part.is_empty() || !part.iter().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if part == b"1004" {
+            mentioned = true;
+        }
+    }
+    mentioned.then_some(enable)
 }
 
 impl TermBuffer {
@@ -173,6 +225,7 @@ impl TermBuffer {
         self.raw = std::collections::VecDeque::new();
         self.charset = crate::terminal::CharsetTracker::default();
         self.mouse_tracked = false;
+        self.focus_reporting = false;
     }
 
     // ---- Absolute-coordinate selection helpers (#18 follow-up) -------------
@@ -594,6 +647,19 @@ impl TermBuffer {
         out
     }
 
+    /// A complete OSC sequence sits in `csi_pending`. OSC 52 (clipboard,
+    /// #605) is consumed here; every other OSC goes on to the parser.
+    fn finish_osc(&mut self, display: &mut Vec<u8>) {
+        if self.csi_pending.starts_with(OSC52_PREFIX) {
+            if let Some(text) = parse_osc52(&self.csi_pending) {
+                self.osc52_clipboard = Some(text);
+            }
+            self.csi_pending.clear();
+        } else {
+            display.extend(self.csi_pending.drain(..));
+        }
+    }
+
     /// Feed bytes to vt100 and capture scrolled-off lines into history.
     ///
     /// We detect scroll by diffing the screen before/after a `process`, which
@@ -666,6 +732,9 @@ impl TermBuffer {
                             // to US-ASCII, so a TUI that died in line-drawing
                             // mode can't leave the shell drawn as `q x l` (#543).
                             self.charset = crate::terminal::CharsetTracker::default();
+                            // RIS also turns every private mode off.
+                            self.focus_reporting = false;
+                            self.modify_other_keys = 0;
                         }
                         display.extend(self.csi_pending.drain(..));
                         if byte == 0x1b {
@@ -695,13 +764,14 @@ impl TermBuffer {
                 CsiState::Osc => {
                     self.csi_pending.push(byte);
                     if byte == 0x07 {
-                        display.extend(self.csi_pending.drain(..));
+                        self.finish_osc(&mut display);
                         self.csi_state = CsiState::Normal;
                     } else if byte == 0x1b {
                         self.csi_state = CsiState::OscEsc;
-                    } else if self.csi_pending.len() > 4096 {
+                    } else if self.csi_pending.len() > osc_buffer_limit(&self.csi_pending) {
                         // Malformed/unbounded OSC: stop buffering, same escape
-                        // hatch as the CSI arm below.
+                        // hatch as the CSI arm below. The parser ignores the
+                        // rest, so an oversized OSC 52 simply does nothing.
                         display.extend(self.csi_pending.drain(..));
                         self.csi_state = CsiState::Normal;
                     }
@@ -710,7 +780,7 @@ impl TermBuffer {
                     self.csi_pending.push(byte);
                     if byte == b'\\' {
                         // ST terminator.
-                        display.extend(self.csi_pending.drain(..));
+                        self.finish_osc(&mut display);
                         self.csi_state = CsiState::Normal;
                     } else {
                         self.csi_state = CsiState::Osc;
@@ -719,6 +789,12 @@ impl TermBuffer {
                 CsiState::Csi => {
                     self.csi_pending.push(byte);
                     if (0x40..=0x7e).contains(&byte) {
+                        if let Some(enabled) = focus_reporting_mode(&self.csi_pending) {
+                            self.focus_reporting = enabled;
+                        }
+                        if let Some(level) = modify_other_keys_mode(&self.csi_pending) {
+                            self.modify_other_keys = level;
+                        }
                         if let Some(kind) = terminal_query(&self.csi_pending) {
                             self.ingest_display_bytes(&display);
                             display.clear();
@@ -737,6 +813,11 @@ impl TermBuffer {
                                 // video option; do not claim unsupported features.
                                 TerminalQuery::PrimaryDeviceAttributes => {
                                     replies.extend_from_slice(b"\x1b[?1;2c")
+                                }
+                                TerminalQuery::ModifyOtherKeys => {
+                                    replies.extend_from_slice(
+                                        format!("\x1b[>4;{}m", self.modify_other_keys).as_bytes(),
+                                    );
                                 }
                             }
                         } else {
@@ -765,44 +846,79 @@ impl TermBuffer {
         replies
     }
 
+    /// Process locally generated terminal state without logging it as remote output
+    /// or running remote stream preprocessing (`csi_state`, charset, JSON formatting).
+    pub(crate) fn ingest_local(&mut self, input: &[u8]) {
+        self.ingest_display_bytes(input);
+    }
+
     fn ingest_display_bytes(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
-        // CSI 3 J means "erase saved lines". The vt100 crate clears its own
-        // scrollback, but MeatShell maintains a separate rendered history and a
-        // raw replay stream for resize reflow. Drop both sides of that history,
+        // CSI 3 J means "erase saved lines", and CSI 2 J ("erase display") is
+        // what `clear` and Ctrl+L send when the terminfo has no E3 capability.
+        // Both mean the pre-erase scrollback is gone. The vt100 crate clears its
+        // own scrollback, but MeatShell maintains a separate rendered history and
+        // a raw replay stream for resize reflow. Drop both sides of that history,
         // including when the CSI sequence was split across SSH reads (#319).
         //
-        // Only the new bytes (plus the last 3 retained ones, for a split
-        // sequence) can contain a new CSI 3 J. Scanning the whole retained
-        // stream instead cost a 2 MiB memmove + scan per chunk, which
-        // dominated ingest during log floods.
-        let carry = self.raw.len().min(3);
+        // Only the new bytes (plus a short tail from `self.raw`, for a sequence
+        // split across SSH reads) can contain a new erase or alt-screen toggle.
+        // Scanning the whole retained stream instead cost a 2 MiB memmove + scan
+        // per chunk, which dominated ingest during log floods.
+        let carry = self.raw.len().min(15);
         let window_start = self.raw.len() - carry;
+        let start_alt = self.parser.screen().alternate_screen();
         let erase_saved_through = {
             let mut probe = Vec::with_capacity(carry + bytes.len());
             probe.extend(self.raw.range(window_start..).copied());
             probe.extend_from_slice(bytes);
-            probe
-                .windows(4)
-                .rposition(|window| window == b"\x1b[3J")
-                .map(|position| window_start + position + 4)
+            last_normal_screen_erase(&probe, carry, start_alt).map(|end| window_start + end)
         };
         // Retain the (post-rewrite) stream, capped, so a resize can replay it at
         // the new width and reflow already-printed output (#169).
         self.raw.extend(bytes.iter().copied());
+        // Only erases that occurred on the normal screen trim the replay stream:
+        // entering (`?1049h ... CSI 2J`), repainting, or leaving (`CSI 2J ... ?1049l`)
+        // an alt-screen program like Vim/tmux must preserve both `raw` and `history`.
         if let Some(end) = erase_saved_through {
             self.raw.drain(..end);
-            self.history.clear();
-            self.prev.clear();
-            self.view_offset = 0;
-            self.sel_anchor = None;
-            self.sel_focus = None;
-            self.sel_ranges.clear();
         }
         self.cap_raw();
         self.feed_batched(bytes);
+        // Only clear MeatShell's scrollback history when an erase actually ran
+        // on the normal screen (`clear` / Ctrl+L). When Vim exits it often emits
+        // `CSI 2J` (clearing its own alt screen) followed by `CSI ?1049l` in the
+        // same read; checking only the post-feed `alternate_screen()` state used
+        // to misclassify that teardown as a normal-screen clear and wipe the
+        // pre-Vim scrollback. (A plain disconnect has no erase and keeps its
+        // history — see `release_history_keep_screen`, #451.)
+        if erase_saved_through.is_some() {
+            // Erasing the scrollback is evicting every history row at once:
+            // move the selection with the live screen instead of dropping it.
+            // Ink-based CLIs (Grok CLI, Gemini CLI…) send `CSI 2J CSI 3J CSI H`
+            // on every re-render once their output outgrows the window — a
+            // spinner does that several times a second — so clearing here made
+            // their output impossible to select (#560). A selection that lay
+            // only in the erased history still goes away.
+            let erased = self.history.len();
+            let on_screen = |point: Option<(usize, u16)>| point.is_some_and(|(row, _)| row >= erased);
+            let keep = on_screen(self.sel_anchor)
+                || on_screen(self.sel_focus)
+                || self.sel_ranges.iter().any(|&(a, f)| a.0 >= erased || f.0 >= erased);
+            if keep {
+                self.shift_marks_after_eviction(erased);
+            } else {
+                self.sel_anchor = None;
+                self.sel_focus = None;
+                self.sel_ranges.clear();
+                self.find_cursor = None;
+            }
+            self.history.clear();
+            self.prev.clear();
+            self.view_offset = 0;
+        }
     }
 
     /// Feed a (already HVP-rewritten) byte slice to vt100 in bounded batches,
@@ -876,6 +992,15 @@ impl TermBuffer {
         self.sel_focus = None;
         self.sel_ranges.clear();
         self.feed_batched(&stream);
+        // Replaying retained output from a smaller window can reinstate a stale
+        // DECSTBM scroll region (e.g. `\x1b[1;24r` emitted by ncurses/vim/apt
+        // when the terminal was 24 rows tall). If the cursor later lands on the
+        // bottom row below that stale margin, LF becomes a no-op and every new
+        // line overwrites the same row until Ctrl+L. Reset the scroll region to
+        // the full new height while keeping the cursor where replay left it.
+        let (cur_row, cur_col) = self.parser.screen().cursor_position();
+        let reset = format!("\x1b[r\x1b[{};{}H", cur_row + 1, cur_col + 1);
+        self.parser.process(reset.as_bytes());
     }
 
     /// Refresh the cached `mouse_tracked` flag from the parser's current mouse
@@ -1066,5 +1191,211 @@ impl TermBuffer {
             scroll_max: self.history.len() as i32,
             scroll_offset: self.view_offset as i32,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Normal-screen erase detection (alt-screen aware)
+// ---------------------------------------------------------------------------
+
+/// Find the end offset (within `probe`) of the last `CSI 2J` or `CSI 3J`
+/// sequence that executed on the normal screen.
+///
+/// Tracks DEC private alt-screen toggles (`?47`, `?1047`, `?1049`, including
+/// combined parameter lists like `?1049;2004l`) so erases sent while entering,
+/// repainting, or exiting an alt-screen program (e.g. Vim sending `CSI 2J`
+/// followed by `CSI ?1049l` in the same chunk) never wipe normal-screen
+/// scrollback or its resize-reflow replay stream.
+///
+/// `carry` is the prefix length copied from `self.raw` to catch sequences split
+/// across reads; `start_alt` is the parser's alt-screen state immediately after
+/// `probe[..carry]`, so only sequences completing past `carry` are evaluated.
+fn last_normal_screen_erase(probe: &[u8], carry: usize, start_alt: bool) -> Option<usize> {
+    let mut in_alt = start_alt;
+    let mut last_erase = None;
+    let mut i = 0;
+    while i < probe.len() {
+        if probe[i] != 0x1b || i + 1 >= probe.len() || probe[i + 1] != b'[' {
+            i += 1;
+            continue;
+        }
+        if i + 4 <= probe.len()
+            && (probe[i + 2] == b'2' || probe[i + 2] == b'3')
+            && probe[i + 3] == b'J'
+        {
+            let end = i + 4;
+            if end > carry && !in_alt {
+                last_erase = Some(end);
+            }
+            i = end;
+            continue;
+        }
+        if i + 2 < probe.len() && probe[i + 2] == b'?' {
+            let mut j = i + 3;
+            while j < probe.len() && (probe[j].is_ascii_digit() || probe[j] == b';') {
+                j += 1;
+            }
+            if j < probe.len() && (probe[j] == b'h' || probe[j] == b'l') {
+                let end = j + 1;
+                if end > carry {
+                    let params = &probe[i + 3..j];
+                    let toggles_alt = params
+                        .split(|&b| b == b';')
+                        .any(|p| p == b"47" || p == b"1047" || p == b"1049");
+                    if toggles_alt {
+                        in_alt = probe[j] == b'h';
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    last_erase
+}
+
+// ---------------------------------------------------------------------------
+// OSC 52: remote programs setting the local clipboard (#605)
+// ---------------------------------------------------------------------------
+// `ESC ] 52 ; <selection> ; <base64> (BEL | ESC \\)` is how tmux copy-mode,
+// Claude Code, Codex, Neovim and others copy over SSH, where they cannot reach
+// the local clipboard any other way. Only writes are honoured: a query
+// (`<base64>` = "?") would let any remote program read the clipboard, so it is
+// never answered.
+
+const OSC52_PREFIX: &[u8] = b"\x1b]52;";
+/// Largest OSC 52 sequence buffered (base64), ~3 MiB of copied text.
+pub(crate) const OSC52_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Every other OSC (titles, colours, hyperlinks) stays small.
+const OSC_MAX_BYTES: usize = 4096;
+
+fn osc_buffer_limit(pending: &[u8]) -> usize {
+    // Only a sequence that is *confirmed* to be an OSC 52 write earns the large
+    // budget. `ESC ]` alone must not: a stray `ESC ]` in a binary serial stream
+    // (or any OSC that never terminates) is withheld from the screen while it is
+    // buffered, so 4 MiB would look like minutes of a dead terminal on a
+    // 115200-baud line — 0.8.5's 4 KiB cap recovered in well under a second
+    // (#619). A real OSC 52 write confirms its `ESC ] 52 ;` prefix within the
+    // first five bytes, so a payload split across reads still gets the budget.
+    if pending.starts_with(OSC52_PREFIX) {
+        OSC52_MAX_BYTES
+    } else {
+        OSC_MAX_BYTES
+    }
+}
+
+/// The text of a complete OSC 52 write, or `None` for queries, clears, and
+/// payloads that are not base64-encoded UTF-8.
+pub(crate) fn parse_osc52(sequence: &[u8]) -> Option<String> {
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    use base64::Engine as _;
+    let body = sequence.strip_prefix(OSC52_PREFIX)?;
+    let body = body
+        .strip_suffix(b"\x07")
+        .or_else(|| body.strip_suffix(b"\x1b\\"))?;
+    // `<selection>;` — c (clipboard), p (primary), s, 0-7; all go to the one
+    // clipboard this platform has.
+    let split = body.iter().position(|&b| b == b';')?;
+    let data = &body[split + 1..];
+    if data.is_empty() || data == b"?" {
+        return None;
+    }
+    // Some senders drop the padding or wrap long lines.
+    let cleaned: Vec<u8> = data.iter().copied().filter(|b| !b.is_ascii_whitespace()).collect();
+    let engine = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    );
+    let bytes = engine.decode(cleaned).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    (!text.is_empty()).then_some(text)
+}
+
+#[cfg(test)]
+mod osc52_tests {
+    use super::*;
+
+    #[test]
+    fn writes_decode_and_queries_are_refused() {
+        assert_eq!(parse_osc52(b"\x1b]52;c;aGVsbG8gd29ybGQ=\x07").as_deref(), Some("hello world"));
+        // ST terminator, empty selection, no padding, CJK text.
+        assert_eq!(parse_osc52(b"\x1b]52;;5L2g5aW9\x1b\\").as_deref(), Some("你好"));
+        assert_eq!(parse_osc52(b"\x1b]52;c;aGk\x07").as_deref(), Some("hi"));
+        // A query must never be answered; clears and junk are ignored.
+        assert_eq!(parse_osc52(b"\x1b]52;c;?\x07"), None);
+        assert_eq!(parse_osc52(b"\x1b]52;c;\x07"), None);
+        assert_eq!(parse_osc52(b"\x1b]52;c;!!notbase64\x07"), None);
+        assert_eq!(parse_osc52(b"\x1b]52;c;//79\x07"), None, "not UTF-8");
+    }
+
+    #[test]
+    fn only_osc52_gets_the_large_buffer() {
+        assert_eq!(osc_buffer_limit(b"\x1b]52;c;AAAA"), OSC52_MAX_BYTES);
+        assert_eq!(osc_buffer_limit(b"\x1b]52;"), OSC52_MAX_BYTES);
+        assert_eq!(osc_buffer_limit(b"\x1b]0;title"), OSC_MAX_BYTES);
+        assert_eq!(osc_buffer_limit(b"\x1b]8;;http"), OSC_MAX_BYTES);
+        // An OSC that could still turn out to be OSC 52 gets no large budget:
+        // if it never terminates, everything buffered here is missing from the
+        // screen, so 4 MiB would look like a dead terminal on a serial line
+        // (#619). The confirmed prefix still earns the budget within five bytes.
+        assert_eq!(osc_buffer_limit(b"\x1b]5"), OSC_MAX_BYTES);
+        assert_eq!(osc_buffer_limit(b"\x1b]"), OSC_MAX_BYTES);
+    }
+}
+
+#[cfg(test)]
+mod focus_reporting_tests {
+    use super::focus_reporting_mode;
+
+    #[test]
+    fn enable_and_disable_are_recognised() {
+        assert_eq!(focus_reporting_mode(b"\x1b[?1004h"), Some(true));
+        assert_eq!(focus_reporting_mode(b"\x1b[?1004l"), Some(false));
+    }
+
+    #[test]
+    fn combined_mode_lists_mentioning_1004_are_honoured() {
+        assert_eq!(focus_reporting_mode(b"\x1b[?1;1004h"), Some(true));
+        assert_eq!(focus_reporting_mode(b"\x1b[?1004;1002;1006l"), Some(false));
+    }
+
+    #[test]
+    fn other_modes_and_junk_are_ignored() {
+        assert_eq!(focus_reporting_mode(b"\x1b[?1002h"), None);
+        assert_eq!(focus_reporting_mode(b"\x1b[?1049l"), None);
+        assert_eq!(focus_reporting_mode(b"\x1b[?1004;h"), None);
+        assert_eq!(focus_reporting_mode(b"\x1b[1004h"), None);
+        assert_eq!(focus_reporting_mode(b"\x1b[?1004"), None);
+    }
+}
+
+#[cfg(test)]
+mod modify_other_keys_tests {
+    use super::{modify_other_keys_mode, terminal_query, TerminalQuery};
+
+    #[test]
+    fn set_and_reset_are_recognised() {
+        assert_eq!(modify_other_keys_mode(b"\x1b[>4;2m"), Some(2));
+        assert_eq!(modify_other_keys_mode(b"\x1b[>4;1m"), Some(1));
+        assert_eq!(modify_other_keys_mode(b"\x1b[>4;0m"), Some(0));
+        assert_eq!(modify_other_keys_mode(b"\x1b[>4m"), Some(0));
+        assert_eq!(modify_other_keys_mode(b"\x1b[>4n"), Some(0));
+    }
+
+    #[test]
+    fn other_resources_and_junk_are_ignored() {
+        assert_eq!(modify_other_keys_mode(b"\x1b[>1;2m"), None);
+        assert_eq!(modify_other_keys_mode(b"\x1b[>2m"), None);
+        assert_eq!(modify_other_keys_mode(b"\x1b[>4;m"), None);
+        assert_eq!(modify_other_keys_mode(b"\x1b[>4;x m"), None);
+        assert_eq!(modify_other_keys_mode(b"\x1b[4;2m"), None);
+        assert_eq!(modify_other_keys_mode(b"\x1b[>4;2"), None);
+    }
+
+    #[test]
+    fn the_query_is_recognised() {
+        assert_eq!(terminal_query(b"\x1b[?4m"), Some(TerminalQuery::ModifyOtherKeys));
+        assert_eq!(terminal_query(b"\x1b[?4h"), None);
     }
 }

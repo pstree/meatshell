@@ -4,8 +4,8 @@ use tokio::task::JoinHandle;
 use crate::config::PortForward;
 
 use super::{
-    CredentialResponder, HostKeyResponder, MfaResponder, ProcInfo, ProcessKillResult, RemoteEntry,
-    RemoteTreeNode, RuntimeTunnelInfo, SessionCommand, SystemDetails,
+    CredentialResponder, GpuSample, HostKeyResponder, MfaResponder, ProcInfo, ProcessKillResult,
+    RemoteEntry, RemoteTreeNode, RuntimeTunnelInfo, SessionCommand, SystemDetails,
 };
 
 /// Events emitted back to the UI thread.
@@ -15,6 +15,12 @@ pub enum SessionEvent {
     Status(String),
     /// A chunk of stdout/stderr output from the remote shell.
     Output(String),
+    /// Fence emitted by a session worker right after writing an interrupt
+    /// (`Ctrl+C`, `0x03`) to the PTY. Output queued before this fence belongs to
+    /// an earlier epoch, so any terminal-query reply (`CSI 6n` CPR, etc.)
+    /// produced from that pre-interrupt output is dropped instead of being sent
+    /// after `0x03` and echoed by the shell.
+    InterruptEpoch(u64),
     /// Connection is up.
     Connected,
     /// Connection closed (either cleanly or after an error).
@@ -86,6 +92,11 @@ pub enum SessionEvent {
         procs: Vec<ProcInfo>,
     },
 
+    /// Per-GPU utilization/VRAM from the dedicated `nvidia-smi` channel.
+    /// Empty means the host has no usable NVIDIA tooling or the channel closed;
+    /// the sidebar hides the GPU row in that case.
+    GpuStats { gpus: Vec<GpuSample> },
+
     /// A command the user ran in the terminal, captured via the shell hook
     /// (OSC 697) so it can join the command-box history (#113).
     CommandRan(String),
@@ -98,6 +109,18 @@ pub enum SessionEvent {
     CwdChanged(String),
     /// SFTP directory listing arrived.
     SftpEntries {
+        path: String,
+        entries: Vec<RemoteEntry>,
+    },
+    /// Folder names of one directory, for path completion. A peek never
+    /// navigates the panel; a stale answer is dropped by its `path`.
+    SftpDirPeek {
+        path: String,
+        names: Vec<String>,
+    },
+    /// A folder listing for the command bar's path picker (#251). Like a peek
+    /// this never navigates the panel or touches its tree.
+    SftpPickerEntries {
         path: String,
         entries: Vec<RemoteEntry>,
     },
@@ -161,6 +184,12 @@ impl SessionHandle {
         let _ = self
             .commands
             .send(SessionCommand::SetResourceMonitoring(enabled));
+    }
+
+    pub fn set_process_detail(&self, enabled: bool) {
+        let _ = self
+            .commands
+            .send(SessionCommand::SetProcessDetail(enabled));
     }
 
     pub fn add_tunnel(&self, id: String, forward: PortForward) {

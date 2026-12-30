@@ -6,6 +6,18 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 
+msgid "GPU status"
+msgstr "GPU 状态"
+
+msgid "Utilization"
+msgstr "利用率"
+
+msgid "VRAM"
+msgstr "显存"
+
+msgid "VRAM used"
+msgstr "显存占用"
+
 msgid "Not connected"
 msgstr "未连接"
 
@@ -285,6 +297,21 @@ msgstr "分组名称"
 msgid "Move to"
 msgstr "移动到"
 
+msgid "Color"
+msgstr "颜色"
+
+msgid "No color"
+msgstr "无颜色"
+
+msgid "New subgroup"
+msgstr "新建子分组"
+
+msgid "Move up"
+msgstr "上移"
+
+msgid "Move down"
+msgstr "下移"
+
 msgid "Status"
 msgstr "运行状态"
 
@@ -333,6 +360,15 @@ msgstr "命令"
 msgid "No processes"
 msgstr "无进程"
 
+msgid "No matching processes"
+msgstr "没有匹配的进程"
+
+msgid "Search name, PID or port (comma separated)…"
+msgstr "搜索进程名、PID 或端口（多个用英文逗号分隔）…"
+
+msgid "MEM (MB)"
+msgstr "内存(MB)"
+
 msgid "Quick"
 msgstr "快捷"
 
@@ -350,6 +386,24 @@ msgstr "发送"
 
 msgid "No quick commands yet"
 msgstr "暂无快捷命令"
+
+msgid "Command parameters"
+msgstr "命令参数"
+
+msgid "Fill the fields the command asks for; a blank field stays as written."
+msgstr "填写命令需要的参数；留空的字段保持原样。"
+
+msgid "Value"
+msgstr "值"
+
+msgid "Up"
+msgstr "上一级"
+
+msgid "Use this folder"
+msgstr "使用此文件夹"
+
+msgid "Loading..."
+msgstr "加载中..."
 
 msgid "Group (optional)"
 msgstr "分组（可选）"
@@ -375,8 +429,8 @@ msgstr "搜索历史"
 msgid "Port forwarding"
 msgstr "端口转发"
 
-msgid "Advanced (encoding, proxy, tunnels)"
-msgstr "高级（字符集、代理、隧道）"
+msgid "Advanced (encoding, proxy, tunnels, X11 forwarding)"
+msgstr "高级（字符集、代理、隧道、X11转发）"
 
 msgid "Terminal character encoding"
 msgstr "终端字符集"
@@ -425,6 +479,24 @@ msgstr "-R：服务器端口 → 由本机访问的目标"
 
 msgid "-D: local SOCKS5 proxy"
 msgstr "-D：本地 SOCKS5 代理"
+
+msgid "X11 forwarding"
+msgstr "X11转发"
+
+msgid "Enable X11 forwarding"
+msgstr "启用X11转发"
+
+msgid "DISPLAY"
+msgstr "DISPLAY"
+
+msgid ":0.0 (Leave blank to use environment variables)"
+msgstr ":0.0 (留空则使用环境变量)"
+
+msgid "XAUTHORITY"
+msgstr "XAUTHORITY"
+
+msgid ".Xauthority (Leave blank to use environment variables)"
+msgstr ".Xauthority (留空则使用环境变量)"
 
 msgid "meatshell — a lightweight Rust + Slint SSH client by 'lil meatball'"
 msgstr "meatshell — 一个由「一坨肉」开发的轻量 Rust + Slint SSH 客户端"
@@ -638,6 +710,12 @@ msgstr "域名\\用户名 或 user@domain"
 
 msgid "Domain (optional)"
 msgstr "域（可选）"
+
+msgid "Use system RDP client (mstsc / FreeRDP)"
+msgstr "使用系统 RDP 客户端（mstsc / FreeRDP）"
+
+msgid "Open in Windows Remote Desktop (mstsc) on Windows or FreeRDP on Linux/macOS instead of the built-in tab."
+msgstr "在 Windows 上调用系统自带的远程桌面（mstsc），在 Linux/macOS 上调用 FreeRDP，而不使用内置标签页渲染。"
 
 
 
@@ -873,3 +951,61 @@ msgstr "右键复制或粘贴"
 
 msgid "Copy selection, otherwise paste. Shift+right-click opens the menu. Multiline paste confirmation still applies."
 msgstr "有选区时复制，否则粘贴；Shift+右键打开菜单。多行粘贴仍需按设置确认。"
+
+msgid "Saved credential"
+msgstr "已保存的认证"
+
+msgid "This session logs in with the saved credential above. Change its username or password in Settings › Credentials; every session that uses it follows."
+msgstr "此会话使用上面选择的已保存认证登录。在 设置 › 认证管理 中修改用户名或密码，所有使用它的会话都会同步更新。"
+
+
+msgid "SSH agent"
+msgstr "SSH Agent"
+
+msgid "Signs in with a key from a running SSH agent: Bitwarden, 1Password, KeePassXC or the OpenSSH agent. Nothing secret is saved with this session. Approve the login in your password manager if it asks."
+msgstr "使用正在运行的 SSH Agent（Bitwarden、1Password、KeePassXC 或 OpenSSH Agent）中的密钥登录，此会话不保存任何密码或私钥。如密码管理器弹出确认，请批准登录。"
+
+msgid "Default app"
+msgstr "系统默认程序"
+
+msgid "Default editor"
+msgstr "默认编辑器"
+
+msgid "Choose program…"
+msgstr "选择程序…"
+
+msgid "Recent connections"
+msgstr "最近连接"
+
+msgid "Clear recents"
+msgstr "清除最近连接"
+
+msgid "Remove from recents"
+msgstr "从最近连接中移除"
+
+msgid "Select all"
+msgstr "全选"
+
+msgid "Clear selection"
+msgstr "取消全选"
+
+msgid "Reconnect"
+msgstr "重新连接"
+
+msgid "Disconnect"
+msgstr "断开连接"
+
+msgid "The desktop opens in the system remote desktop window; closing this tab ends the session."
+msgstr "远程桌面在系统客户端窗口中打开；关闭此标签页会结束该会话。"
+
+msgid "Remote session"
+msgstr "远程会话"
+
+msgid "Resolution"
+msgstr "分辨率"
+
+msgid "Frame rate"
+msgstr "帧率"
+
+msgid "Session traffic"
+msgstr "会话带宽"

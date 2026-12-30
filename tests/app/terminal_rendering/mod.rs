@@ -33,6 +33,9 @@ fn make_buf(
         sel_focus: None,
         sel_ranges: Vec::new(),
         mouse_tracked: false,
+        focus_reporting: false,
+        modify_other_keys: 0,
+        key_caps: crate::terminal::xterm_key_caps(),
         history: history.iter().map(|s| hist_line(s).into()).collect(),
         prev: Vec::new(),
         view_offset,
@@ -40,6 +43,7 @@ fn make_buf(
         displayed_text: Vec::new(),
         csi_state: CsiState::Normal,
         csi_pending: Vec::new(),
+        osc52_clipboard: None,
         raw: std::collections::VecDeque::new(),
         session_log: None,
         session_log_spec: None,
@@ -627,4 +631,309 @@ fn selection_stays_on_its_text_while_a_full_scrollback_evicts_lines() {
     // The view and the selection both still show the same text.
     assert_eq!(buf.history[buf.vis_to_abs(0)].plain(), first_visible_before);
     assert_eq!(buf.extract_selection_text(), before);
+}
+
+#[test]
+fn erasing_scrollback_keeps_a_selection_on_the_live_screen() {
+    // Ink-based CLIs (Grok CLI…) redraw with `CSI 2J CSI 3J CSI H` many times
+    // a second; a selection on the screen must survive each frame (#560).
+    let mut buf = make_buf(4, 30, &["old 1", "old 2"], &["grok: hello world"], 0);
+    let _ = buf.ingest(b"\r\nprime\r\n");
+    let row = buf.vis_to_abs(0);
+    buf.sel_anchor = Some((row, 6));
+    buf.sel_focus = Some((row, 10));
+    let before = buf.extract_selection_text();
+    assert_eq!(before, "hello");
+
+    let frame = b"\x1b[2J\x1b[3J\x1b[Hgrok: hello world\r\n> thinking";
+    for _ in 0..5 {
+        let _ = buf.ingest(frame);
+    }
+    assert!(buf.history.is_empty(), "CSI 3J still erases the scrollback");
+    assert_eq!(buf.extract_selection_text(), "hello");
+
+    // A selection that lay only in the erased history goes away.
+    let _ = buf.ingest(b"\r\n1\r\n2\r\n3\r\n4\r\n5\r\n");
+    assert!(!buf.history.is_empty());
+    buf.sel_anchor = Some((0, 0));
+    buf.sel_focus = Some((0, 3));
+    let _ = buf.ingest(b"\x1b[2J\x1b[3J\x1b[H");
+    assert!(buf.sel_anchor.is_none() && buf.sel_focus.is_none());
+}
+
+#[test]
+fn plain_clear_without_erase_saved_lines_drops_preclear_scrollback() {
+    // bash `clear` (terminfo without E3) and readline's Ctrl+L send
+    // `CSI H CSI 2J` with no `CSI 3J`; wheeling up afterwards must not show
+    // the pre-clear output again.
+    let mut buf = make_buf(4, 30, &["old 1", "old 2"], &["live"], 0);
+    let _ = buf.ingest(b"\r\nprime\r\n");
+    assert!(!buf.history.is_empty());
+    buf.view_offset = buf.history.len();
+
+    let _ = buf.ingest(b"\x1b[H\x1b[2Jfresh prompt");
+    assert!(buf.history.is_empty(), "CSI 2J erases the scrollback too");
+    assert_eq!(buf.view_offset, 0);
+    let built = buf.render();
+    assert!(
+        !built.spans.iter().any(|s| s.text.contains("old 1")),
+        "no pre-clear row may render"
+    );
+    // The raw replay stream lost the pre-clear bytes as well, so a resize
+    // cannot resurrect them through a reflow.
+    let raw: String = String::from_utf8_lossy(&buf.raw.iter().copied().collect::<Vec<_>>()).into();
+    assert!(!raw.contains("prime") && !raw.contains("old 1"));
+}
+
+#[test]
+fn alt_screen_erases_do_not_wipe_normal_scrollback() {
+    // tmux/vim enter with `?1049h` and then repaint with `CSI 2J` every frame;
+    // the normal screen's scrollback must survive all of that.
+    let mut buf = make_buf(4, 30, &["old 1", "old 2"], &["live"], 0);
+    let _ = buf.ingest(b"\r\nprime\r\n");
+    let hist_len = buf.history.len();
+
+    let _ = buf.ingest(b"\x1b[?1049h\x1b[H\x1b[2Jvim screen");
+    assert!(buf.parser.screen().alternate_screen());
+    assert_eq!(buf.history.len(), hist_len, "entering keeps the scrollback");
+
+    let _ = buf.ingest(b"\x1b[H\x1b[2Jvim repaint");
+    assert_eq!(buf.history.len(), hist_len, "alt-screen frames keep it too");
+    // And they must not truncate the replay stream: pre-feed the screen is
+    // already the alt screen, so those frames may not drain `raw` the way a
+    // normal-screen `clear` does (matching the pre-fix behaviour for tmux).
+    let len_after_first_frame = buf.raw.len();
+    let _ = buf.ingest(b"\x1b[H\x1b[2Jvim repaint again");
+    assert!(
+        buf.raw.len() > len_after_first_frame,
+        "alt-screen frames keep the replay stream instead of truncating it"
+    );
+
+    // Leaving the alt screen restores the pre-tmux screen and its history.
+    let _ = buf.ingest(b"\x1b[?1049l");
+    assert!(!buf.parser.screen().alternate_screen());
+    assert_eq!(buf.history.len(), hist_len);
+}
+
+#[test]
+fn vim_exit_clearing_alt_screen_before_leaving_keeps_normal_scrollback() {
+    // Vim commonly sends `CSI 2J` (clearing its own alt screen) followed by
+    // `CSI ?1049l` (returning to the normal screen) in the same read.
+    // Neither entering nor exiting may drop the normal screen's scrollback or
+    // its resize-reflow replay bytes.
+    let mut buf = make_buf(4, 30, &["old 1", "old 2"], &["live"], 0);
+    let _ = buf.ingest(b"\r\nprime\r\n");
+    let hist_len = buf.history.len();
+
+    let _ = buf.ingest(b"\x1b[?1049h\x1b[H\x1b[2Jvim content");
+    assert!(buf.parser.screen().alternate_screen());
+    assert_eq!(buf.history.len(), hist_len);
+    let raw_after_enter: String =
+        String::from_utf8_lossy(&buf.raw.iter().copied().collect::<Vec<_>>()).into();
+    assert!(
+        raw_after_enter.contains("prime"),
+        "entering alt screen with CSI 2J must not drain normal-screen replay bytes"
+    );
+
+    let _ = buf.ingest(b"\x1b[H\x1b[2J\x1b[?1049l$ ");
+    assert!(!buf.parser.screen().alternate_screen());
+    assert_eq!(
+        buf.history.len(),
+        hist_len,
+        "leaving alt screen after an alt-screen CSI 2J must keep pre-vim scrollback"
+    );
+    let raw_after_exit: String =
+        String::from_utf8_lossy(&buf.raw.iter().copied().collect::<Vec<_>>()).into();
+    assert!(
+        raw_after_exit.contains("prime"),
+        "leaving alt screen must keep normal-screen replay bytes for resize reflow"
+    );
+
+    // Entering, clearing, and leaving all in a single chunk must also preserve
+    // normal-screen scrollback.
+    let _ = buf.ingest(b"\x1b[?1049h\x1b[2Jquick view\x1b[?1049l");
+    assert!(!buf.parser.screen().alternate_screen());
+    assert_eq!(buf.history.len(), hist_len);
+
+    // A genuine normal-screen clear after leaving alt screen still clears it.
+    let _ = buf.ingest(b"\x1b[?1049hvim again");
+    let _ = buf.ingest(b"\x1b[?1049l\x1b[H\x1b[2Jfresh");
+    assert!(!buf.parser.screen().alternate_screen());
+    assert!(buf.history.is_empty());
+}
+
+#[test]
+fn osc52_copy_reaches_the_clipboard_slot_without_touching_the_screen() {
+    // #605: tmux copy-mode / Claude Code / Codex copy over SSH with OSC 52,
+    // often split across reads.
+    let mut buffer = make_buf(5, 40, &[], &[], 0);
+    let replies = buffer.ingest(b"before \x1b]52;c;Y29waWVk");
+    assert!(replies.is_empty());
+    assert_eq!(buffer.osc52_clipboard, None, "not complete yet");
+    buffer.ingest(b"IHRleHQ=\x07after");
+    assert_eq!(buffer.osc52_clipboard.as_deref(), Some("copied text"));
+    let screen = buffer.parser.screen().contents();
+    assert!(screen.contains("before after"), "{screen:?}");
+    assert!(!screen.contains("Y29w"), "payload must not be drawn: {screen:?}");
+
+    // A clipboard query is swallowed and never answered.
+    buffer.osc52_clipboard = None;
+    let replies = buffer.ingest(b"\x1b]52;c;?\x1b\\");
+    assert!(replies.is_empty());
+    assert_eq!(buffer.osc52_clipboard, None);
+}
+
+#[test]
+fn ingest_local_exits_alt_screen_without_logging_or_tripping_pending_osc() {
+    let dir = std::env::temp_dir().join(format!("ms-ingest-local-{}", uuid::Uuid::new_v4()));
+    let path = dir.join("reconnect.log");
+    let mut buf = make_buf(4, 30, &[], &[], 0);
+    buf.session_log_spec = Some(crate::terminal::SessionLogSpec {
+        name: "prod".into(),
+        target: "root@10.0.0.1:22".into(),
+        mode: crate::config::SessionLogMode::Default,
+    });
+    buf.start_session_log_at(&path).unwrap();
+
+    let _ = buf.ingest(b"host$ vim\r\n");
+    let _ = buf.ingest(b"\x1b[?1049h");
+    // `TranscriptLines` is in `Normal` state here, so any accidental
+    // `session_log.write_output` inside `ingest_local` would emit this line.
+    buf.ingest_local(b"LOCAL_NOTICE\r\n");
+
+    // Simulate a disconnect on the alternate screen while an unterminated OSC
+    // sequence is still buffered in `csi_pending`.
+    let _ = buf.ingest(b"\x1b[H\x1b[2Jvim buffer\x1b]0;unterminated-title");
+    assert!(buf.parser.screen().alternate_screen());
+    assert!(buf.csi_state == CsiState::Osc);
+
+    // Local reconnect cleanup must bypass `csi_state` and `session_log`,
+    // restore the normal screen, and record `?1049l` in `raw` so later reflows
+    // stay on the normal screen too.
+    buf.ingest_local(b"\x1b[?1049l");
+    assert!(!buf.parser.screen().alternate_screen());
+    assert!(
+        buf.parser.screen().contents().contains("host$ vim"),
+        "normal screen must be restored: {:?}",
+        buf.parser.screen().contents()
+    );
+
+    buf.reflow(4, 24);
+    assert!(!buf.parser.screen().alternate_screen());
+    assert!(
+        buf.parser.screen().contents().contains("host$ vim"),
+        "reflow replay must also exit alt screen: {:?}",
+        buf.parser.screen().contents()
+    );
+
+    assert_eq!(buf.stop_session_log().as_deref(), Some(path.as_path()));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(text.contains("host$ vim"), "{text}");
+    assert!(!text.contains("LOCAL_NOTICE"), "{text}");
+    assert!(!text.contains("1049"), "{text}");
+}
+
+#[test]
+fn local_terminal_notices_stay_out_of_session_log_and_preserve_open_prompt() {
+    let dir = std::env::temp_dir().join(format!("ms-local-notice-{}", uuid::Uuid::new_v4()));
+    let path = dir.join("picked.log");
+    let mut buf = make_buf(6, 60, &[], &["Router> "], 0);
+    buf.session_log_spec = Some(crate::terminal::SessionLogSpec {
+        name: "core switch".into(),
+        target: "serial COM3 @9600".into(),
+        mode: crate::config::SessionLogMode::Default,
+    });
+    buf.start_session_log_at(&path).unwrap();
+
+    // Starting a log from the tab menu prints a local `[session log]` banner:
+    // it must appear on screen without polluting the new log or breaking the
+    // open `Router> ` prompt seeded by `write_screen_snapshot`.
+    tab_session_log::notice(&mut buf, "32", "[session log] recording to picked.log");
+    assert!(buf
+        .parser
+        .screen()
+        .contents()
+        .contains("[session log] recording to picked.log"));
+
+    let _ = buf.ingest(b"show version\r\nVersion 1.0\r\n");
+
+    let bufs = TermBuffers::default();
+    bufs.lock()
+        .unwrap()
+        .insert("tab".into(), Arc::new(Mutex::new(buf)));
+
+    ingest_local_terminal_output(
+        &bufs,
+        "tab",
+        b"\r\n[meatshell] Cannot open foo.bin: binary file\r\n",
+    );
+
+    // Even if the stream disconnected mid-OSC, a local disconnect hint must
+    // still render on screen instead of being swallowed into `csi_pending`.
+    with_term_buf(&bufs, "tab", |b| {
+        let _ = b.ingest(b"\x1b]0;half-title");
+        assert!(b.csi_state == CsiState::Osc);
+    });
+    ingest_local_terminal_output(&bufs, "tab", b"\r\n\x1b[31mDisconnected\x1b[0m\r\n");
+
+    let closed = with_term_buf(&bufs, "tab", |b| {
+        assert!(
+            b.parser.screen().contents().contains("Disconnected"),
+            "disconnect notice must survive pending OSC: {:?}",
+            b.parser.screen().contents()
+        );
+        b.stop_session_log()
+    })
+    .unwrap();
+    assert_eq!(closed.as_deref(), Some(path.as_path()));
+
+    // `apply_session_log_to_buffer` failure notice also uses `ingest_local`
+    // (`&path` is an existing regular file, so using it as the log directory fails).
+    let mut err_buf = make_buf(4, 200, &[], &[], 0);
+    err_buf.session_log_spec = Some(crate::terminal::SessionLogSpec {
+        name: "bad".into(),
+        target: "local".into(),
+        mode: crate::config::SessionLogMode::On,
+    });
+    let _ = err_buf.ingest(b"\x1b]0;half-title");
+    apply_session_log_to_buffer(&mut err_buf, true, &path);
+    let err_screen = err_buf.parser.screen().contents();
+    assert!(
+        err_screen.contains("[会话日志]") || err_screen.contains("[session log]"),
+        "log-creation failure notice must render despite pending OSC: {err_screen:?}"
+    );
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(text.contains("Router> show version"), "{text}");
+    assert!(text.contains("Version 1.0"), "{text}");
+    assert!(!text.contains("[session log] recording"), "{text}");
+    assert!(!text.contains("Cannot open foo.bin"), "{text}");
+    assert!(!text.contains("Disconnected"), "{text}");
+}
+
+#[test]
+fn reflow_resets_stale_scroll_region_from_smaller_window_without_moving_cursor() {
+    let mut buf = make_buf(4, 30, &[], &[], 0);
+    // Simulate a program (e.g. vim/less/apt) setting DECSTBM to the old 4-row
+    // height on exit, leaving the cursor on row 1, col 8 ("prompt$ ").
+    let _ = buf.ingest(b"\x1b[1;4rhello\r\nprompt$ ");
+    assert_eq!(buf.parser.screen().cursor_position(), (1, 8));
+
+    // Growing the terminal to 8 rows replays `self.raw` including `\x1b[1;4r`.
+    // Reflow must keep the cursor position and reset DECSTBM to the new height
+    // so output at the bottom row still scrolls normally instead of overwriting
+    // the same line.
+    buf.reflow(8, 30);
+    assert_eq!(buf.parser.screen().cursor_position(), (1, 8));
+
+    let _ = buf.ingest(b"\x1b[8;1Hline-one\r\nline-two\r\nline-three");
+    let contents = buf.parser.screen().contents();
+    assert!(
+        contents.contains("line-one")
+            && contents.contains("line-two")
+            && contents.contains("line-three"),
+        "lines below old scroll margin must scroll instead of overwriting one row: {contents:?}"
+    );
 }

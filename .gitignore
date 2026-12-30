@@ -10,3 +10,7 @@ Cargo.lock
 /opencode.jsonc
 /.qoder
 /docs/superpowers
+/.ai
+.workbuddy
+/Claude\ outputs/561/
+/Claude\ outputs/

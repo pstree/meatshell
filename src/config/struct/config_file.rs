@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
-use super::{DockEdgeSer, OutputHighlightRule, QuickCommand, Secret, Session};
+use super::{Credential, DockEdgeSer, OutputHighlightRule, QuickCommand, Secret, Session};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WslProfile {
@@ -62,13 +64,18 @@ fn default_wallpaper() -> String {
 }
 
 /// Bump when `migrate_defaults` gains a new one-time default-layout change.
-pub const DEFAULTS_REV: u32 = 3;
+pub const DEFAULTS_REV: u32 = 4;
 
 pub(crate) const PREVIOUS_DEFAULT_WALLPAPER_TRANSPARENCY: f32 = 0.38;
 pub(crate) const PREVIOUS_DEFAULT_WALLPAPER_OVERLAY: f32 =
     1.0 - PREVIOUS_DEFAULT_WALLPAPER_TRANSPARENCY;
-pub(crate) const DEFAULT_WALLPAPER_TRANSPARENCY: f32 = 0.15;
+pub(crate) const DEFAULT_WALLPAPER_TRANSPARENCY: f32 = 0.60;
 pub(crate) const DEFAULT_WALLPAPER_OVERLAY: f32 = 1.0 - DEFAULT_WALLPAPER_TRANSPARENCY;
+/// Wallpaper transparency each display mode starts from: choosing a mode in
+/// Settings moves the transparency slider here, and it stays adjustable. A
+/// sharp wallpaper needs more panel behind text; a blurred one can show more.
+pub(crate) const TRANSPARENT_MODE_WALLPAPER_TRANSPARENCY: f32 = 0.20;
+pub(crate) const FROSTED_MODE_WALLPAPER_TRANSPARENCY: f32 = 0.60;
 
 pub(crate) fn default_sidebar_width() -> f32 {
     220.0
@@ -106,6 +113,10 @@ pub(crate) fn default_quick_panel_height() -> f32 {
 pub struct ConfigFile {
     #[serde(default)]
     pub sessions: Vec<Session>,
+    /// Saved SSH logins shared by sessions (#526). Secrets are encrypted at
+    /// rest like session passwords.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<Credential>,
     /// User-managed WSL launch entries. An empty list keeps the implicit default
     /// WSL entry for backwards compatibility.
     #[serde(default)]
@@ -113,9 +124,22 @@ pub struct ConfigFile {
     /// User-defined agent launchers shown next to the detected ones (#427).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_agents: Vec<CustomAgent>,
+    /// Folder every agent launcher starts in (#629). Empty = the user's home,
+    /// which is what a shell opens in by itself.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_directory: String,
+    /// Working folders picked for each agent launcher (`agent:<key>` as the
+    /// key), newest first. The folder picker preselects the first entry, so
+    /// reopening an agent returns to where it last ran.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_directories: BTreeMap<String, Vec<String>>,
     /// User-defined local shells listed with the built-in ones (#538).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_shells: Vec<CustomShell>,
+    /// Edits to and removals of the built-in / detected shells and agents
+    /// (#612), keyed by launcher id (`system:pwsh`, `agent:claude`, …).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub launcher_overrides: std::collections::BTreeMap<String, super::LauncherOverride>,
     /// Preset SFTP download directory. Empty = ask each time.
     #[serde(default)]
     pub download_dir: String,
@@ -186,6 +210,16 @@ pub struct ConfigFile {
     /// `Some([])` means the user explicitly expanded every folder.
     #[serde(default)]
     pub collapsed_session_groups: Option<Vec<String>>,
+    /// Quick Connect folder label colours (#561): display group name
+    /// ("default" for ungrouped, "system"/"agents" for the built-in folders)
+    /// → lowercase `#rrggbb`. Folders without an entry use the theme colours.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub session_group_colors: std::collections::BTreeMap<String, String>,
+    /// Quick Connect folders the user moved by hand (#654), as full paths in
+    /// display order. A folder that is not listed sorts after its listed
+    /// siblings, alphabetically; empty = everything alphabetical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_group_order: Vec<String>,
     /// Stored inverted ("don't follow") so both serde and the Default derive
     /// yield `false` = the feature defaults to ON: the SFTP panel follows the
     /// terminal's cd (OSC 7) unless the user opts out in Interface settings.
@@ -195,6 +229,9 @@ pub struct ConfigFile {
     /// preset download dir. Defaults to false (#87).
     #[serde(default)]
     pub download_always_ask: bool,
+    /// Retain interrupted SFTP downloads for a later retry.
+    #[serde(default)]
+    pub download_resume: bool,
     /// Hide the quick-command bar under the terminal. Defaults to false.
     #[serde(default)]
     pub hide_cmd_bar: bool,
@@ -205,10 +242,19 @@ pub struct ConfigFile {
     /// Right-click copies a selection or pastes when no selection exists.
     #[serde(default)]
     pub right_click_copy: bool,
+    /// Stored inverted so configs from before #605 get the default: remote
+    /// programs (tmux, Claude Code, Codex, Neovim) may copy to the local
+    /// clipboard with OSC 52. Reading the clipboard is never allowed.
+    #[serde(default)]
+    pub osc52_clipboard_disabled: bool,
     /// Stored inverted so Ctrl+Alt+V, Shift+Insert, and middle-click paste stay
     /// enabled for existing users (#300).
     #[serde(default)]
     pub extra_paste_shortcuts_disabled: bool,
+    /// Stored inverted so inline terminal command completion hints stay enabled
+    /// for existing users unless explicitly turned off in Input settings.
+    #[serde(default)]
+    pub prompt_hint_disabled: bool,
     /// User-customised keyboard shortcuts: action id → chord string such as
     /// "Ctrl+Shift+C". Only overrides are stored; an action missing here uses
     /// its built-in (platform-specific) default, so "reset all" is just
@@ -223,6 +269,14 @@ pub struct ConfigFile {
     /// the detached editor window. Defaults to false (#494).
     #[serde(default)]
     pub editor_embedded: bool,
+    /// Program used by "Edit with external editor" (#553). Empty = the OS
+    /// default app for the file type, as before.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub external_editor: String,
+    /// Arguments for `external_editor`; `{file}` marks where the file goes,
+    /// otherwise it is appended last.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub external_editor_args: String,
     /// Hide auxiliary panels and edge strips so the terminal fills the window.
     #[serde(default)]
     pub zen_mode: bool,
@@ -294,6 +348,10 @@ pub struct ConfigFile {
     /// Machine-wide: the same folders exist for every session.
     #[serde(default, skip_serializing_if = "super::LocalPlaces::is_empty")]
     pub local_places: super::LocalPlaces,
+    /// Recently opened connections, most recent first. Machine-local: never
+    /// exported or synced (see `recent_connections.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_connections: Vec<super::RecentConnection>,
     /// Local pane display options (#532 follow-up): show hidden / system
     /// entries, and which column the list is sorted by.
     #[serde(default)]
@@ -311,6 +369,9 @@ pub struct ConfigFile {
     /// Collapse the bottom SFTP panel on startup (#78).
     #[serde(default)]
     pub collapse_sftp_default: bool,
+    /// Collapse the Home sidebar after opening a connection (opt-in).
+    #[serde(default)]
+    pub auto_collapse_home: bool,
     /// When session-sync is on, also mirror SFTP uploads to the other online
     /// sessions (same path, falling back to each panel's current dir).
     #[serde(default)]
@@ -343,10 +404,26 @@ pub struct ConfigFile {
     /// None means the user has not explicitly collapsed/expanded it yet.
     #[serde(default)]
     pub welcome_collapsed: Option<bool>,
-    /// Frosted-panel opacity over a wallpaper (0.30–1.00); user-adjustable via the
-    /// Interface › Wallpaper opacity slider. 0 = use the current default.
+    /// Background opacity shared by every page/window over a wallpaper
+    /// (0.00–1.00, slider shows it as transparency); 0 = wallpaper fully
+    /// visible, 1 = fully covered. Persisted via the Interface › Wallpaper
+    /// transparency slider.
     #[serde(default)]
     pub wallpaper_overlay: f32,
+    /// Legacy (rev 4) transparency-mode backdrop-layer opacity. Moved into
+    /// `wallpaper_overlay` on load; kept so old configs migrate once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallpaper_gap_dim: Option<f32>,
+    /// Keep dialogs, menus, dropdowns and editors on an opaque surface over a
+    /// wallpaper (readability escape hatch). False = they follow the unified
+    /// wallpaper transparency.
+    #[serde(default)]
+    pub opaque_popups: bool,
+    /// Panel layout style (Settings › Wallpaper & theme): false = rounded
+    /// floating cards separated by gaps, true = square panels flush together
+    /// and divided by 1px lines. Default false keeps the card layout.
+    #[serde(default)]
+    pub flat_panels: bool,
     /// Colour theme preset id (Settings › Wallpaper & theme). Empty = default.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub color_theme: String,
@@ -357,6 +434,11 @@ pub struct ConfigFile {
     /// the interface or switches light/dark. Default false keeps them on.
     #[serde(default)]
     pub immersive_colors_disabled: bool,
+    /// Wallpaper display mode (Settings › Wallpaper & theme):
+    /// "" / "transparency" = the sharp wallpaper shows through translucent
+    /// panels (default); "frosted-glass" = blurred wallpaper + light/dark wash.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wallpaper_display_mode: String,
     /// Terminal colour scheme used in dark mode (Settings › Terminal colours).
     /// Empty = the default MeatShell terminal colours.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -405,6 +487,15 @@ pub struct ConfigFile {
     /// Allow MCP clients to upload local files and download remote files.
     #[serde(default = "default_mcp_preview_enabled")]
     pub mcp_allow_file_transfers: bool,
+    /// Allow MCP run_command to elevate with sudo or run as another user
+    /// (#614). Off unless the user opts in: elevation turns an agent's
+    /// mistake into a system-wide one.
+    #[serde(default)]
+    pub mcp_allow_sudo: bool,
+    /// Stored inverted so a missing key — every config written before #614 —
+    /// keeps the MCP audit log on.
+    #[serde(default)]
+    pub mcp_audit_disabled: bool,
     /// One-time default-layout migration marker (#new-user-defaults). 0 = config
     /// predates the migration. `migrate_defaults` bumps it to `DEFAULTS_REV` after
     /// pushing the new look (default wallpaper / welcome-as-sidebar / right-docked

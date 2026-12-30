@@ -4,21 +4,30 @@
 //! on the shared Tokio runtime; commands come in via an MPSC channel and
 //! output lines are pushed back via an `UnboundedSender<SessionEvent>`.
 
-use std::path::Path;
+use std::env::var_os;
+use std::fs::File;
+use std::io::BufReader;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-
-use anyhow::{anyhow, Context, Result};
-use async_trait::async_trait;
-use russh::client::{self, Handle, Handler, Msg};
-use russh::keys::key::PrivateKeyWithHashAlg;
-use russh::keys::{decode_secret_key, load_secret_key, PrivateKey};
-use russh::{Channel, ChannelId, ChannelMsg, Disconnect};
-use ssh_key::{HashAlg, PublicKey};
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::task::JoinHandle;
 
 use crate::config::{AuthMethod, PortForward, Secret, Session, SessionTrigger};
 use crate::i18n::t;
+use anyhow::{anyhow, Context, Result};
+use rand::RngCore as _;
+use russh::client::{self, Handle, Handler, Msg};
+use russh::keys::key::PrivateKeyWithHashAlg;
+use russh::keys::{decode_secret_key, load_secret_key, PrivateKey};
+use russh::keys::PublicKeyOrCertificate;
+use russh::client::ChannelOpenHandle;
+use russh::{Channel, ChannelId, ChannelMsg, ChannelOpenFailure, Disconnect};
+use ssh_key::{HashAlg, PublicKey};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::task::JoinHandle;
+use x11rb_protocol::parse_display::ParsedDisplay;
+use x11rb_protocol::xauth::Family;
 
 use super::connection::{
     connect_ssh_stream, disconnect_ssh, network_stage, HandshakeHandler, HostKeyWait,
@@ -118,6 +127,20 @@ pub(crate) fn load_session_private_key(session: &Session, pass: &str) -> Result<
     }
     load_secret_key(Path::new(&key_path), pass)
         .with_context(|| format!("failed to load key {key_path}"))
+}
+
+/// The hash to sign a public-key login with. Only RSA needs one: the best
+/// `rsa-sha2-*` the server lists in `server-sig-algs`, or SHA-1 `ssh-rsa` for
+/// a server that lists neither. Servers that send no list get `rsa-sha2-256`
+/// (accepted since OpenSSH 7.2), as before the russh 0.61 upgrade.
+pub(crate) async fn rsa_hash<H: Handler>(handle: &Handle<H>, is_rsa: bool) -> Option<HashAlg> {
+    if !is_rsa {
+        return None;
+    }
+    match handle.best_supported_rsa_hash().await {
+        Ok(Some(best)) => best,
+        _ => Some(HashAlg::Sha256),
+    }
 }
 
 /// Format a byte count as a human-readable string.
@@ -258,12 +281,15 @@ impl PromptShell {
         }
     }
 }
-const PROMPT_SHELL_PROBE: &[u8] = b"if [ -n \"$BASH_VERSION\" ]; then printf '__MEATSHELL_SHELL__:bash\\n'; elif [ -n \"$ZSH_VERSION\" ]; then printf '__MEATSHELL_SHELL__:zsh\\n'; else printf '__MEATSHELL_SHELL__:other\\n'; fi";
+// Keep complete reply markers out of the command itself. Some SSH wrappers
+// echo the exec request (sometimes even expanding its backslash escapes).
+const PROMPT_SHELL_PROBE: &[u8] = b"if [ -n \"$BASH_VERSION\" ]; then printf '__MEATSHELL_SHELL__:%s\\n' bash; elif [ -n \"$ZSH_VERSION\" ]; then printf '__MEATSHELL_SHELL__:%s\\n' zsh; else printf '__MEATSHELL_SHELL__:%s\\n' other; fi";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AuxiliaryChannelKind {
     Resources,
     Processes,
+    Gpu,
     SystemInfo,
 }
 
@@ -272,14 +298,18 @@ impl AuxiliaryChannelKind {
         match self {
             Self::Resources => std::time::Duration::from_millis(750),
             Self::Processes => std::time::Duration::from_millis(1500),
-            Self::SystemInfo => std::time::Duration::from_millis(2500),
+            // GPU before the one-shot system-info probe: live data is more
+            // useful than lspci, and the probe stays last as before.
+            Self::Gpu => std::time::Duration::from_millis(2300),
+            Self::SystemInfo => std::time::Duration::from_millis(3100),
         }
     }
 
     fn next(self) -> Option<Self> {
         match self {
             Self::Resources => Some(Self::Processes),
-            Self::Processes => Some(Self::SystemInfo),
+            Self::Processes => Some(Self::Gpu),
+            Self::Gpu => Some(Self::SystemInfo),
             Self::SystemInfo => None,
         }
     }
@@ -371,63 +401,159 @@ async fn open_auxiliary_channel(
     }
 }
 
+/// Budget for the whole shell probe: open the channel, exec, read the answer.
+/// The probe now follows the interactive shell (#644), but it still runs the
+/// user's shell start-up files, and on slow cloud hosts the old 1 s budget
+/// skipped shell integration for the whole session (#606). Hosts that answer
+/// promptly are not slowed down by this.
+const PROMPT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long to keep draining for CHANNEL_CLOSE once the answer has arrived.
+const PROMPT_PROBE_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// Read the probe's answer: `Some(Some(shell))` for bash / zsh, `Some(None)`
 /// for any other shell, `None` while the output is still inconclusive.
 fn prompt_setup_supported(probe_output: &str) -> Option<Option<PromptShell>> {
-    if probe_output.contains("__MEATSHELL_SHELL__:bash") {
-        Some(Some(PromptShell::Bash))
-    } else if probe_output.contains("__MEATSHELL_SHELL__:zsh") {
-        Some(Some(PromptShell::Zsh))
-    } else if probe_output.contains("__MEATSHELL_SHELL__:other") {
-        Some(None)
-    } else {
-        None
+    // A banner may run straight into the marker. Require printf's actual line
+    // ending before accepting the value, even at an SSH packet boundary.
+    probe_output.split_inclusive('\n').find_map(|line| {
+        let (_, reply) = line.rsplit_once("__MEATSHELL_SHELL__:")?;
+        match reply {
+            "bash\n" | "bash\r\n" => Some(Some(PromptShell::Bash)),
+            "zsh\n" | "zsh\r\n" => Some(Some(PromptShell::Zsh)),
+            "other\n" | "other\r\n" => Some(None),
+            _ => None,
+        }
+    })
+}
+
+/// A login script can print an arbitrarily long banner before the answer.
+/// Only a partial marker needs to survive between reads (#606).
+fn feed_prompt_probe(tail: &mut Vec<u8>, data: &[u8]) -> Option<Option<PromptShell>> {
+    const OVERLAP: usize = b"__MEATSHELL_SHELL__:other\r\n".len() - 1;
+    for chunk in data.chunks(256) {
+        tail.extend_from_slice(chunk);
+        if let Some(answer) = prompt_setup_supported(&String::from_utf8_lossy(tail)) {
+            return Some(answer);
+        }
+        tail.drain(..tail.len().saturating_sub(OVERLAP));
     }
+    None
+}
+
+async fn read_prompt_probe(
+    messages: impl futures::Stream<Item = ChannelMsg>,
+    deadline: tokio::time::Instant,
+    session_id: &str,
+) -> Option<PromptShell> {
+    use futures::StreamExt;
+
+    // Some servers reuse channel IDs aggressively, so still drain through
+    // CHANNEL_CLOSE (even after EOF) before opening the PTY. Once the answer
+    // is known the close only gets a short grace period: the overall deadline
+    // is sized for a slow first exec (#606), not for a peer that never closes.
+    let mut answer = None;
+    let mut exec_rejected = false;
+    let mut bytes_seen = 0usize;
+    let mut timed_out = false;
+    let mut wait_until = deadline;
+    let mut messages = std::pin::pin!(messages);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    loop {
+        let message = match tokio::time::timeout_at(wait_until, messages.next()).await {
+            Ok(Some(message)) => message,
+            Ok(None) => break,
+            Err(_) => {
+                timed_out = true;
+                break;
+            }
+        };
+        // Stderr can arrive in the middle of a split stdout marker.
+        let (tail, data) = match message {
+            ChannelMsg::Data { data } => (&mut stdout, data),
+            ChannelMsg::ExtendedData { data, .. } => (&mut stderr, data),
+            // exec(true, ...) queues the request. Its reply arrives here.
+            ChannelMsg::Failure => {
+                exec_rejected = true;
+                continue;
+            }
+            ChannelMsg::Close => break,
+            _ => continue,
+        };
+        bytes_seen += data.len();
+        if !exec_rejected && answer.is_none() {
+            answer = feed_prompt_probe(tail, &data);
+            if answer.is_some() {
+                wait_until =
+                    deadline.min(tokio::time::Instant::now() + PROMPT_PROBE_CLOSE_GRACE);
+            }
+        }
+    }
+    if exec_rejected {
+        tracing::warn!(
+            "[SESSION_START] id={session_id} stage=shell-probe reason=exec-rejected bytes={bytes_seen}"
+        );
+        return None;
+    }
+    let marker = match answer {
+        Some(Some(PromptShell::Bash)) => "bash",
+        Some(Some(PromptShell::Zsh)) => "zsh",
+        Some(None) => "other",
+        None => "none",
+    };
+    if timed_out || answer.is_none() {
+        let reason = match (timed_out, answer) {
+            (true, Some(_)) => "close-timeout",
+            (true, None) => "marker-timeout",
+            _ => "missing-marker",
+        };
+        tracing::warn!(
+            "[SESSION_START] id={session_id} stage=shell-probe reason={reason} marker={marker} bytes={bytes_seen}"
+        );
+    } else {
+        tracing::info!(
+            "[SESSION_START] id={session_id} stage=shell-probe marker={marker} bytes={bytes_seen}"
+        );
+    }
+    answer.flatten()
 }
 
 /// Probe the login shell through a separate exec channel so unsupported shells
 /// never see the long interactive prompt-integration command. In particular,
 /// BusyBox ash (used by OpenWrt) ignores `PROMPT_COMMAND`; injecting into its
 /// line editor only risks a visible partial command or continuation prompt.
-async fn remote_supports_prompt_setup(handle: &Handle<ClientHandler>) -> Option<PromptShell> {
-    let probe = async {
-        let mut channel = handle.channel_open_session().await.ok()?;
-        channel.exec(true, PROMPT_SHELL_PROBE).await.ok()?;
+async fn remote_supports_prompt_setup(
+    handle: &Handle<ClientHandler>,
+    session_id: &str,
+) -> Option<PromptShell> {
+    let deadline = tokio::time::Instant::now() + PROMPT_PROBE_TIMEOUT;
+    let start = async {
+        let channel = handle
+            .channel_open_session()
+            .await
+            .map_err(|_| "open-failed")?;
+        channel
+            .exec(true, PROMPT_SHELL_PROBE)
+            .await
+            .map_err(|_| "exec-failed")?;
         let _ = channel.eof().await;
-
-        let mut output = String::new();
-        let mut supported: Option<Option<PromptShell>> = None;
-        // Drain the channel fully, including the server's CHANNEL_CLOSE. Do not
-        // return as soon as the marker is seen (the old code dropped the Channel
-        // mid-flight) and do not just send `channel.close()` without awaiting the
-        // peer's confirmation: some servers reuse channel IDs aggressively and
-        // will tear down the *next* channel (the interactive shell) if it is
-        // opened while this one is still being torn down. Draining to Close
-        // serializes the teardown and avoids that race.
-        while let Some(message) = channel.wait().await {
-            match message {
-                ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
-                    if supported.is_none() {
-                        output.push_str(&String::from_utf8_lossy(&data));
-                        if let Some(s) = prompt_setup_supported(&output) {
-                            supported = Some(s);
-                        } else if output.len() > 256 {
-                            supported = Some(None);
-                        }
-                    }
-                }
-                ChannelMsg::Close => break,
-                _ => {}
-            }
-        }
-        supported
+        Ok(channel)
     };
-
-    tokio::time::timeout(std::time::Duration::from_millis(1000), probe)
+    let channel = match tokio::time::timeout_at(deadline, start)
         .await
-        .ok()
-        .flatten()
-        .flatten()
+        .unwrap_or(Err("start-timeout"))
+    {
+        Ok(channel) => channel,
+        Err(reason) => {
+            tracing::warn!("[SESSION_START] id={session_id} stage=shell-probe reason={reason}");
+            return None;
+        }
+    };
+    let messages = futures::stream::unfold(channel, |mut channel| async move {
+        let message = channel.wait().await?;
+        Some((message, channel))
+    });
+    read_prompt_probe(messages, deadline, session_id).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1021,6 +1147,7 @@ pub fn spawn_session(
     jump: Vec<Session>,
     initial_cols: u32,
     initial_rows: u32,
+    process_detail: bool,
 ) -> (SessionHandle, UnboundedReceiver<SessionEvent>) {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<SessionCommand>();
     let (evt_tx, evt_rx) = mpsc::unbounded_channel::<SessionEvent>();
@@ -1034,6 +1161,7 @@ pub fn spawn_session(
             evt_tx_for_task.clone(),
             initial_cols,
             initial_rows,
+            process_detail,
         )
         .await
         {
@@ -1232,13 +1360,16 @@ async fn connect_ssh(
     Handle<ClientHandler>,
     Vec<Handle<ClientHandler>>,
     RemoteForwardMap,
+    X11RuntimeState,
 )> {
     let remote_forwards: RemoteForwardMap =
         Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let x11_state = X11RuntimeState::default();
     let handler = ClientHandler {
         host: session.host.clone(),
         port: session.port,
         remote_forwards: remote_forwards.clone(),
+        x11_state: x11_state.clone(),
         events: events.clone(),
         host_key_wait: HostKeyWait::default(),
     };
@@ -1260,11 +1391,11 @@ async fn connect_ssh(
             connect_target_via_jump(jump, &session.host, session.port, config, handler, events)
                 .await
                 .with_context(|| format!("connect {} via jump failed", addr))?;
-        return Ok((handle, jump_handle, remote_forwards));
+        return Ok((handle, jump_handle, remote_forwards, x11_state));
     }
 
     let handle = connect_direct_ssh(session, config, handler, events).await?;
-    Ok((handle, Vec::new(), remote_forwards))
+    Ok((handle, Vec::new(), remote_forwards, x11_state))
 }
 
 /// The shell and SFTP use identical network deadlines and host-key handling.
@@ -1321,6 +1452,7 @@ pub(crate) async fn authenticate_session(
     handle: &mut Handle<ClientHandler>,
     jump_handle: &mut Vec<Handle<ClientHandler>>,
     remote_forwards: &mut RemoteForwardMap,
+    x11_state: &mut X11RuntimeState,
     session: &Session,
     jump: &[Session],
     config: Arc<client::Config>,
@@ -1345,17 +1477,19 @@ pub(crate) async fn authenticate_session(
                 &format!("password authentication at {}:{}", session.host, session.port),
                 handle.authenticate_password(&user, password.as_str()),
             )
-            .await?;
+            .await?
+            .success();
             if !ok {
                 // russh can't switch auth methods on a handle whose first attempt
                 // already failed (it hangs), so reconnect on a fresh handle before
                 // trying keyboard-interactive (#86).
                 disconnect_ssh(handle, "authentication fallback").await;
-                let (h, jh, targets) =
+                let (h, jh, targets, x11) =
                     Box::pin(connect_ssh(session, jump, config.clone(), events)).await?;
                 *handle = h;
                 *jump_handle = jh;
                 *remote_forwards = targets;
+                *x11_state = x11;
                 ok = keyboard_interactive_auth(
                     handle,
                     &user,
@@ -1384,17 +1518,16 @@ pub(crate) async fn authenticate_session(
             // session's password field for it (empty = unencrypted key) (#90).
             let pass = password.as_str();
             let keypair = load_session_private_key(session, pass)?;
-            // RSA keys must be signed with an explicit SHA-2 hash; every other
-            // key type carries its own algorithm, so no override is needed.
-            let hash = keypair.algorithm().is_rsa().then_some(HashAlg::Sha256);
-            let key_with_hash = PrivateKeyWithHashAlg::new(Arc::new(keypair), hash)
-                .context("invalid private key / hash algorithm combination")?;
+            let hash = rsa_hash(handle, keypair.algorithm().is_rsa()).await;
+            let key_with_hash = PrivateKeyWithHashAlg::new(Arc::new(keypair), hash);
             network_stage(
                 &format!("public-key authentication at {}:{}", session.host, session.port),
                 handle.authenticate_publickey(&user, key_with_hash),
             )
             .await?
+            .success()
         }
+        AuthMethod::Agent => agent_auth(handle, &user, session, events).await?,
     };
 
     if authed {
@@ -1402,6 +1535,29 @@ pub(crate) async fn authenticate_session(
     } else {
         Ok(AuthResult::Failed)
     }
+}
+
+/// Log in with keys held by the user's SSH agent (#528); see `agent::login`.
+pub(crate) async fn agent_auth<H: Handler>(
+    handle: &mut Handle<H>,
+    user: &str,
+    session: &Session,
+    events: &UnboundedSender<SessionEvent>,
+) -> Result<bool> {
+    let mut agent = super::agent::Agent::connect().await?;
+    let _ = events.send(SessionEvent::Status(format!(
+        "{} {}@{}:{}",
+        t(
+            "正在通过 SSH Agent 认证（如 Bitwarden 弹出确认，请批准）",
+            "Authenticating with the SSH agent (approve the login if Bitwarden asks)",
+        ),
+        user,
+        session.host,
+        session.port
+    )));
+    super::agent::login(handle, user, &mut agent)
+        .await
+        .with_context(|| format!("SSH agent authentication at {}:{}", session.host, session.port))
 }
 
 /// Connect + authenticate a jump/bastion session, open a `direct-tcpip` channel
@@ -1424,7 +1580,7 @@ where
     // Connect to this hop through its ancestors. Keep every transport alive,
     // including replacement transports created by keyboard-interactive fallback.
     // `Box::pin` breaks the async recursion (connect_ssh → jump → connect_ssh).
-    let (mut jhandle, mut ancestors_alive, mut jump_forwards) =
+    let (mut jhandle, mut ancestors_alive, mut jump_forwards, mut jump_x11) =
         Box::pin(connect_ssh(jump, ancestors, config.clone(), events))
             .await
             .with_context(|| format!("connect jump host {}:{} failed", jump.host, jump.port))?;
@@ -1432,6 +1588,7 @@ where
         &mut jhandle,
         &mut ancestors_alive,
         &mut jump_forwards,
+        &mut jump_x11,
         jump,
         ancestors,
         config.clone(),
@@ -1513,6 +1670,24 @@ pub(crate) const COMPAT_CIPHER: &[russh::cipher::Name] = &[
     russh::cipher::TRIPLE_DES_CBC, // legacy fallback
 ];
 
+// MACs offered to the server, strongest first: russh's default set (SHA-256 /
+// SHA-512, encrypt-then-MAC variants first) plus the legacy SHA-1 MACs appended
+// as last-resort fallbacks, mirroring OpenSSH's client defaults. Some older
+// switches, NAS boxes and network gear only advertise hmac-sha1 (and sometimes
+// only hmac-sha1-etm@openssh.com), so without this tail they die during
+// negotiation with "No common MAC algorithm" even though the KEX and cipher
+// fallbacks already exist. SHA-1 is never preferred: a server that offers a
+// modern MAC still gets one. (russh has no MD5 MAC, so a server that offers
+// *only* hmac-md5 cannot be reached.)
+pub(crate) const COMPAT_MAC: &[russh::mac::Name] = &[
+    russh::mac::HMAC_SHA512_ETM,
+    russh::mac::HMAC_SHA256_ETM,
+    russh::mac::HMAC_SHA512,
+    russh::mac::HMAC_SHA256,
+    russh::mac::HMAC_SHA1_ETM, // legacy fallback
+    russh::mac::HMAC_SHA1,     // legacy fallback
+];
+
 /// Default seconds of server silence before a keepalive is sent (#160, #515).
 pub const KEEPALIVE_DEFAULT_INTERVAL: u32 = 30;
 /// Default unanswered keepalives before the connection counts as dead.
@@ -1581,6 +1756,7 @@ fn ssh_client_config() -> Arc<client::Config> {
         preferred: russh::Preferred {
             kex: std::borrow::Cow::Borrowed(COMPAT_KEX),
             cipher: std::borrow::Cow::Borrowed(COMPAT_CIPHER),
+            mac: std::borrow::Cow::Borrowed(COMPAT_MAC),
             ..russh::Preferred::DEFAULT
         },
         ..<_>::default()
@@ -1603,13 +1779,14 @@ pub async fn test_session_auth(
     events: UnboundedSender<SessionEvent>,
 ) -> Result<()> {
     let config = ssh_client_config();
-    let (mut handle, mut jump_handle, mut remote_forwards) =
+    let (mut handle, mut jump_handle, mut remote_forwards, mut x11_state) =
         connect_ssh(&session, &jump, config.clone(), &events).await?;
 
     let auth = authenticate_session(
         &mut handle,
         &mut jump_handle,
         &mut remote_forwards,
+        &mut x11_state,
         &session,
         &jump,
         config,
@@ -1655,17 +1832,22 @@ pub struct CommandExecution {
 /// The caller must only pass a session after enforcing its own permission
 /// policy. Missing credentials and unknown/changed host keys fail closed because
 /// this headless path has no UI in which to ask the user.
+///
+/// `stdin` is written to the command and then closed (#614): a prompt such as
+/// a package manager's `Y/n` reads the answer the caller supplied, or end of
+/// input, instead of waiting until the timeout.
 pub async fn execute_command(
     session: Session,
     jump: Vec<Session>,
     command: &str,
+    stdin: &[u8],
     timeout: std::time::Duration,
     max_output_bytes: usize,
 ) -> Result<CommandExecution> {
     // A hop which accepts TCP but never completes SSH must not bypass the
     // caller's timeout. Bound the entire route, authentication and command.
     match tokio::time::timeout(timeout, execute_command_inner(
-        session, jump, command, timeout, max_output_bytes,
+        session, jump, command, stdin, timeout, max_output_bytes,
     )).await {
         Ok(result) => result,
         Err(_) => Ok(CommandExecution {
@@ -1679,19 +1861,21 @@ async fn execute_command_inner(
     session: Session,
     jump: Vec<Session>,
     command: &str,
+    stdin: &[u8],
     timeout: std::time::Duration,
     max_output_bytes: usize,
 ) -> Result<CommandExecution> {
     let (events, event_rx) = mpsc::unbounded_channel();
     drop(event_rx);
     let config = ssh_client_config();
-    let (mut handle, mut jump_handle, mut remote_forwards) =
+    let (mut handle, mut jump_handle, mut remote_forwards, mut x11_state) =
         connect_ssh(&session, &jump, config.clone(), &events).await?;
 
     match authenticate_session(
         &mut handle,
         &mut jump_handle,
         &mut remote_forwards,
+        &mut x11_state,
         &session,
         &jump,
         config,
@@ -1712,6 +1896,14 @@ async fn execute_command_inner(
         .exec(true, command.as_bytes())
         .await
         .context("execute remote command")?;
+    if !stdin.is_empty() {
+        channel
+            .data(stdin)
+            .await
+            .context("write command input")?;
+    }
+    // Always close input: nothing else will ever be typed into this channel.
+    channel.eof().await.context("close command input")?;
 
     let collect = async {
         let mut stdout = Vec::new();
@@ -1770,6 +1962,520 @@ fn append_bounded(target: &mut Vec<u8>, data: &[u8], limit: usize, truncated: &m
     *truncated |= take < data.len();
 }
 
+/// Runtime X11 authentication material for an active SSH forwarding channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct X11AuthMaterial {
+    /// Resolved local X server target (Unix socket path or TCP host:port).
+    target: X11Target,
+    /// Random 16-byte MIT-MAGIC-COOKIE-1 presented to the remote SSH server.
+    fake_cookie: [u8; 16],
+    /// Local X server auth protocol (e.g. `MIT-MAGIC-COOKIE-1`), or empty if none.
+    real_protocol: Vec<u8>,
+    /// Local X server auth data, or empty if no local entry exists.
+    real_data: Vec<u8>,
+}
+
+/// Shared runtime slot holding the active X11 authentication material for a connection.
+pub(crate) type X11AuthSlot = Arc<std::sync::Mutex<Option<X11AuthMaterial>>>;
+
+/// Per-connection runtime X11 forwarding state shared between `run_session` and `ClientHandler`.
+#[derive(Clone, Default)]
+pub(crate) struct X11RuntimeState {
+    active: Arc<AtomicBool>,
+    auth: X11AuthSlot,
+}
+
+fn x11_auth_lookup_params(parsed_display: &ParsedDisplay) -> Result<(Family, Vec<u8>)> {
+    let auth_family;
+    let auth_address: Vec<u8>;
+
+    match parsed_display.protocol.as_deref() {
+        Some("unix") => {
+            auth_family = Family::LOCAL;
+            let hostname = hostname::get()?.into_string().unwrap_or_default();
+            auth_address = Vec::from(hostname.as_bytes());
+        }
+        Some(protocol) => {
+            tracing::warn!("unsupported DISPLAY protocol: {protocol}");
+            auth_family = Family::WILD;
+            auth_address = Vec::from(parsed_display.host.as_bytes());
+        }
+        None => {
+            let host_str = parsed_display
+                .host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(parsed_display.host.as_str());
+            if host_str.is_empty() || host_str == "localhost" {
+                auth_family = Family::LOCAL;
+                let hostname = hostname::get()?.into_string().unwrap_or_default();
+                auth_address = Vec::from(hostname.as_bytes());
+            } else {
+                match host_str.parse::<IpAddr>() {
+                    Ok(host) => {
+                        if host.is_loopback() {
+                            auth_family = Family::LOCAL;
+                            let hostname = hostname::get()?.into_string().unwrap_or_default();
+                            auth_address = Vec::from(hostname.as_bytes());
+                        } else {
+                            auth_family = match host {
+                                IpAddr::V4(_) => Family::INTERNET,
+                                IpAddr::V6(_) => Family::INTERNET6,
+                            };
+
+                            let octets: Vec<u8> = match host {
+                                IpAddr::V4(v4) => v4.octets().to_vec(),
+                                IpAddr::V6(v6) => v6.octets().to_vec(),
+                            };
+                            auth_address = octets;
+                        }
+                    }
+                    Err(_) => {
+                        auth_family = Family::SERVER_INTERPRETED;
+                        auth_address = Vec::from(parsed_display.host.as_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((auth_family, auth_address))
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn resolve_local_home_dir() -> Option<PathBuf> {
+    var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            #[cfg(windows)]
+            {
+                var_os("USERPROFILE").filter(|v| !v.is_empty())
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        })
+        .map(PathBuf::from)
+        .or_else(|| directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf()))
+}
+
+fn expand_tilde_path(raw: &str, default_home: Option<&Path>) -> PathBuf {
+    let home = default_home.filter(|p| !p.as_os_str().is_empty());
+    if raw == "~" {
+        if let Some(home) = home {
+            return home.to_path_buf();
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        if let Some(home) = home {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn read_xauthority_file(
+    path: &Path,
+    auth_family: Family,
+    auth_address: &[u8],
+    display: u16,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let file = File::open(path)
+        .with_context(|| format!("failed to open Xauthority file {}", path.display()))?;
+    x11_get_auth_from_reader(BufReader::new(file), auth_family, auth_address, display)
+        .with_context(|| format!("failed to read Xauthority file {}", path.display()))
+}
+
+fn x11_lookup_local_auth_with_env(
+    parsed_display: &ParsedDisplay,
+    x11_xauthority: &str,
+    env_xauthority: Option<&std::ffi::OsStr>,
+    default_home: Option<PathBuf>,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let (auth_family, auth_address) = x11_auth_lookup_params(parsed_display)?;
+
+    let trimmed_xauthority = x11_xauthority.trim();
+    if !trimmed_xauthority.is_empty() {
+        let path = expand_tilde_path(trimmed_xauthority, default_home.as_deref());
+        return read_xauthority_file(&path, auth_family, &auth_address, parsed_display.display);
+    }
+
+    if let Some(raw_env) = env_xauthority.filter(|v| !v.is_empty()) {
+        let env_path = match raw_env.to_str() {
+            Some(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(expand_tilde_path(trimmed, default_home.as_deref()))
+                }
+            }
+            None => Some(PathBuf::from(raw_env)),
+        };
+        if let Some(path) = env_path {
+            return read_xauthority_file(&path, auth_family, &auth_address, parsed_display.display);
+        }
+    }
+
+    let Some(mut path) = default_home.filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(None);
+    };
+    path.push(".Xauthority");
+    match File::open(&path) {
+        Ok(file) => x11_get_auth_from_reader(
+            BufReader::new(file),
+            auth_family,
+            &auth_address,
+            parsed_display.display,
+        )
+        .with_context(|| format!("failed to read Xauthority file {}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => {
+            Err(err).with_context(|| format!("failed to open Xauthority file {}", path.display()))
+        }
+    }
+}
+
+fn x11_lookup_local_auth(
+    parsed_display: &ParsedDisplay,
+    x11_xauthority: &str,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let env_xauthority = var_os("XAUTHORITY");
+    let default_home = resolve_local_home_dir();
+    x11_lookup_local_auth_with_env(
+        parsed_display,
+        x11_xauthority,
+        env_xauthority.as_deref(),
+        default_home,
+    )
+}
+
+fn x11_prepare_auth(
+    parsed_display: ParsedDisplay,
+    target: X11Target,
+    x11_xauthority: String,
+) -> Result<X11AuthMaterial> {
+    let local_auth = x11_lookup_local_auth(&parsed_display, &x11_xauthority)?;
+    let (real_protocol, real_data) = match local_auth {
+        Some((proto, data)) => (proto, data),
+        None => {
+            tracing::warn!(
+                "no matching .Xauthority entry for display {}; forwarding will strip fake cookie",
+                parsed_display.display
+            );
+            (Vec::new(), Vec::new())
+        }
+    };
+
+    let mut fake_cookie = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut fake_cookie);
+
+    Ok(X11AuthMaterial {
+        target,
+        fake_cookie,
+        real_protocol,
+        real_data,
+    })
+}
+
+fn x11_pad_len(len: usize) -> usize {
+    (len + 3) & !3
+}
+
+/// Read the initial X11 client connection setup packet, verify it carries the
+/// session's spoofed cookie, and rewrite the authentication fields to the real
+/// local `.Xauthority` entry (or empty auth when the local X server has none).
+async fn read_and_rewrite_x11_setup<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    auth: &X11AuthMaterial,
+) -> Result<Vec<u8>> {
+    const MAX_X11_SETUP_LEN: usize = 16 * 1024;
+    let mut buf = Vec::with_capacity(128);
+    let mut chunk = [0u8; 1024];
+
+    while buf.len() < 12 {
+        let n = reader
+            .read(&mut chunk)
+            .await
+            .context("read X11 setup header")?;
+        if n == 0 {
+            return Err(anyhow!("unexpected EOF while reading X11 setup header"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+
+    let big_endian = match buf[0] {
+        b'B' => true,
+        b'l' => false,
+        other => return Err(anyhow!("invalid X11 byte-order marker: 0x{other:02x}")),
+    };
+    let read_u16 = |slice: &[u8]| -> u16 {
+        if big_endian {
+            u16::from_be_bytes([slice[0], slice[1]])
+        } else {
+            u16::from_le_bytes([slice[0], slice[1]])
+        }
+    };
+    let write_u16 = |val: u16| -> [u8; 2] {
+        if big_endian {
+            val.to_be_bytes()
+        } else {
+            val.to_le_bytes()
+        }
+    };
+
+    let proto_name_len = read_u16(&buf[6..8]) as usize;
+    let proto_data_len = read_u16(&buf[8..10]) as usize;
+    let header_len = 12usize
+        .saturating_add(x11_pad_len(proto_name_len))
+        .saturating_add(x11_pad_len(proto_data_len));
+    if header_len > MAX_X11_SETUP_LEN {
+        return Err(anyhow!("X11 setup header too large ({header_len} bytes)"));
+    }
+
+    while buf.len() < header_len {
+        let n = reader
+            .read(&mut chunk)
+            .await
+            .context("read X11 setup auth payload")?;
+        if n == 0 {
+            return Err(anyhow!("unexpected EOF while reading X11 setup payload"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+
+    let proto_name = &buf[12..12 + proto_name_len];
+    let data_offset = 12 + x11_pad_len(proto_name_len);
+    let proto_data = &buf[data_offset..data_offset + proto_data_len];
+
+    if proto_name != b"MIT-MAGIC-COOKIE-1" || !constant_time_eq(proto_data, &auth.fake_cookie) {
+        return Err(anyhow!("X11 connection failed spoofed cookie verification"));
+    }
+
+    let real_name_len = u16::try_from(auth.real_protocol.len())
+        .context("local X11 auth protocol name exceeds u16")?;
+    let real_data_len =
+        u16::try_from(auth.real_data.len()).context("local X11 auth data exceeds u16")?;
+
+    let mut rewritten = Vec::with_capacity(
+        12 + x11_pad_len(auth.real_protocol.len())
+            + x11_pad_len(auth.real_data.len())
+            + (buf.len() - header_len),
+    );
+    rewritten.extend_from_slice(&buf[0..6]);
+    rewritten.extend_from_slice(&write_u16(real_name_len));
+    rewritten.extend_from_slice(&write_u16(real_data_len));
+    rewritten.extend_from_slice(&buf[10..12]);
+    rewritten.extend_from_slice(&auth.real_protocol);
+    rewritten.resize(
+        rewritten.len() + (x11_pad_len(auth.real_protocol.len()) - auth.real_protocol.len()),
+        0,
+    );
+    rewritten.extend_from_slice(&auth.real_data);
+    rewritten.resize(
+        rewritten.len() + (x11_pad_len(auth.real_data.len()) - auth.real_data.len()),
+        0,
+    );
+    rewritten.extend_from_slice(&buf[header_len..]);
+
+    Ok(rewritten)
+}
+
+fn x11_get_auth_from_reader<R: std::io::Read>(
+    mut reader: R,
+    family: Family,
+    address: &[u8],
+    display: u16,
+) -> std::io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+    fn read_u16<R: std::io::Read>(r: &mut R) -> std::io::Result<u16> {
+        let mut buf = [0u8; 2];
+        r.read_exact(&mut buf)?;
+        Ok(u16::from_be_bytes(buf))
+    }
+
+    fn read_bytes<R: std::io::Read>(r: &mut R) -> std::io::Result<Vec<u8>> {
+        let len = read_u16(r)? as usize;
+        let mut buf = vec![0u8; len];
+        r.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
+    let display_str = display.to_string();
+    let display_bytes = display_str.as_bytes();
+
+    loop {
+        let entry_family = match read_u16(&mut reader) {
+            Ok(f) => Family::from(f),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let entry_address = read_bytes(&mut reader)?;
+        let entry_number = read_bytes(&mut reader)?;
+        let entry_name = read_bytes(&mut reader)?;
+        let entry_data = read_bytes(&mut reader)?;
+
+        let family_addr_matches = family == Family::WILD
+            || entry_family == Family::WILD
+            || (family == entry_family && address == entry_address.as_slice());
+        let number_matches = entry_number.is_empty() || entry_number == display_bytes;
+
+        if family_addr_matches && number_matches && entry_name == b"MIT-MAGIC-COOKIE-1" {
+            return Ok(Some((entry_name, entry_data)));
+        }
+    }
+}
+
+struct X11StateGuard {
+    state: X11RuntimeState,
+}
+
+impl Drop for X11StateGuard {
+    fn drop(&mut self) {
+        self.state.active.store(false, Ordering::Release);
+        *self.state.auth.lock().unwrap() = None;
+    }
+}
+
+async fn wait_x11_request_reply(channel: &mut Channel<Msg>) -> Result<()> {
+    let deadline = super::connection::SSH_NETWORK_TIMEOUT;
+    tokio::time::timeout(deadline, async {
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Success) => return Ok(()),
+                Some(ChannelMsg::Failure) => {
+                    return Err(anyhow!("server rejected X11 forwarding request"));
+                }
+                Some(ChannelMsg::WindowAdjusted { .. }) => continue,
+                Some(ChannelMsg::Close) | None => {
+                    return Err(anyhow!("channel closed before X11 request reply"));
+                }
+                Some(_) => continue,
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        anyhow!(
+            "request x11 reply timed out after {} seconds",
+            deadline.as_secs()
+        )
+    })?
+}
+
+async fn setup_x11_forwarding(
+    channel: &mut Channel<Msg>,
+    session: &Session,
+    x11_state: &X11RuntimeState,
+) -> Option<String> {
+    let trimmed_display = session.x11_display.trim();
+    let display = (!trimmed_display.is_empty()).then(|| trimmed_display.to_string());
+    let xauthority = session.x11_xauthority.clone();
+    let (screen, auth) = match tokio::task::spawn_blocking(
+        move || -> std::result::Result<(u16, X11AuthMaterial), String> {
+            let parsed_display = x11rb_protocol::parse_display::parse_display(display.as_deref())
+                .map_err(|e| {
+                tracing::warn!("parse x11 display failed: {e}");
+                format!(
+                    "{}: {e}",
+                    t(
+                        "X11 转发未启用，无法解析 DISPLAY",
+                        "X11 forwarding disabled: invalid DISPLAY",
+                    )
+                )
+            })?;
+            let target = resolve_x11_target(&parsed_display, cfg!(unix)).map_err(|e| {
+                tracing::warn!("resolve x11 target failed: {e}");
+                format!(
+                    "{}: {e}",
+                    t(
+                        "X11 转发未启用，无法解析 DISPLAY",
+                        "X11 forwarding disabled: invalid DISPLAY",
+                    )
+                )
+            })?;
+            let screen = parsed_display.screen;
+            let auth = x11_prepare_auth(parsed_display, target, xauthority).map_err(|e| {
+                tracing::warn!("get x11 auth data failed: {e:#}");
+                format!(
+                    "{}: {e:#}",
+                    t(
+                        "X11 转发未启用，读取 Xauthority 失败",
+                        "X11 forwarding disabled: failed to read Xauthority",
+                    )
+                )
+            })?;
+            Ok((screen, auth))
+        },
+    )
+    .await
+    {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(warning)) => return Some(warning),
+        Err(e) => {
+            tracing::warn!("x11 auth task failed: {e}");
+            return Some(format!(
+                "{}: {e}",
+                t(
+                    "X11 转发未启用，认证初始化失败",
+                    "X11 forwarding disabled: auth setup failed",
+                )
+            ));
+        }
+    };
+
+    let fake_cookie_hex = encode_hex(&auth.fake_cookie);
+    *x11_state.auth.lock().unwrap() = Some(auth);
+    x11_state.active.store(true, Ordering::Release);
+
+    let send_res = network_stage(
+        &format!("request x11 at {}:{}", session.host, session.port),
+        channel.request_x11(
+            true,
+            false,
+            "MIT-MAGIC-COOKIE-1",
+            fake_cookie_hex,
+            screen as u32,
+        ),
+    )
+    .await;
+
+    let reply_res = match send_res {
+        Ok(()) => wait_x11_request_reply(channel).await,
+        Err(e) => Err(e),
+    };
+
+    if let Err(err) = reply_res {
+        *x11_state.auth.lock().unwrap() = None;
+        x11_state.active.store(false, Ordering::Release);
+        tracing::warn!("x11 forwarding request failed: {err:#}");
+        return Some(format!(
+            "{}: {err:#}",
+            t(
+                "X11 转发请求被拒绝或失败，将继续连接普通终端",
+                "X11 forwarding unavailable; continuing without X11",
+            )
+        ));
+    }
+
+    None
+}
+
 async fn run_session(
     session: Session,
     jump: Vec<Session>,
@@ -1777,6 +2483,7 @@ async fn run_session(
     events: UnboundedSender<SessionEvent>,
     initial_cols: u32,
     initial_rows: u32,
+    initial_process_detail: bool,
 ) -> Result<()> {
     let session_started = std::time::Instant::now();
     let _ = events.send(SessionEvent::Status(format!(
@@ -1789,7 +2496,7 @@ async fn run_session(
 
     let config = ssh_client_config();
 
-    let (mut handle, mut jump_handle, mut remote_forwards) =
+    let (mut handle, mut jump_handle, mut remote_forwards, mut x11_state) =
         connect_ssh(&session, &jump, config.clone(), &events).await?;
     tracing::info!(
         "[SESSION_START] id={} stage=transport-ready elapsed_ms={}",
@@ -1805,6 +2512,7 @@ async fn run_session(
         &mut handle,
         &mut jump_handle,
         &mut remote_forwards,
+        &mut x11_state,
         &session,
         &jump,
         config.clone(),
@@ -1842,16 +2550,9 @@ async fn run_session(
     // Keep the jump-host connection alive for the whole session — the direct-tcpip
     // tunnel that carries this session rides on it (#211).
     let _jump_keepalive = jump_handle;
-
-    // The integration body is Bash/Zsh-specific. Probe out-of-band before the
-    // interactive channel exists, so ash/dash/fish/unknown shells never receive
-    // (and therefore can never display or get stuck parsing) the setup command.
-    let prompt_shell = if session.disable_shell_integration {
-        None
-    } else {
-        remote_supports_prompt_setup(&handle).await
+    let _x11_state_guard = X11StateGuard {
+        state: x11_state.clone(),
     };
-    let prompt_setup_supported = prompt_shell.is_some();
 
     // --- Shell channel --------------------------------------------------
     let mut channel = network_stage(
@@ -1859,6 +2560,12 @@ async fn run_session(
         handle.channel_open_session(),
     )
     .await?;
+
+    let x11_warning = if session.x11_forwarding_enabled {
+        setup_x11_forwarding(&mut channel, &session, &x11_state).await
+    } else {
+        None
+    };
 
     network_stage(
         &format!("request PTY at {}:{}", session.host, session.port),
@@ -1879,6 +2586,48 @@ async fn run_session(
     )
     .await?;
 
+    // The integration body is Bash/Zsh-specific. Probe out-of-band on a
+    // separate exec channel, so ash/dash/fish/unknown shells never receive
+    // (and therefore can never display or get stuck parsing) the setup
+    // command. The interactive shell's own output waits in its channel.
+    //
+    // Only after the shell request (#644): sshd keeps the PAM login messages
+    // (Ubuntu / Debian's update-motd "system information" banner, last login)
+    // for the first session it starts and discards them once that session is
+    // running, but only a PTY shell prints them. A probe started first took
+    // the banner with it. sshd handles a connection's requests in order, so
+    // the shell request above is always the first session.
+    //
+    // The shell is read while the probe runs: russh hands each channel's
+    // messages over through a bounded queue, and a full one (a long login
+    // script) would stall the whole connection, the probe included. What
+    // arrives is kept in `shell_backlog`, which the main pump replays first.
+    let mut shell_backlog: std::collections::VecDeque<Option<ChannelMsg>> =
+        std::collections::VecDeque::new();
+    let prompt_shell = if session.disable_shell_integration {
+        tracing::info!(
+            "[SESSION_START] id={} stage=shell-probe reason=disabled-by-session",
+            session.id
+        );
+        None
+    } else {
+        let mut probe = std::pin::pin!(remote_supports_prompt_setup(&handle, &session.id));
+        loop {
+            tokio::select! {
+                shell = &mut probe => break shell,
+                msg = channel.wait() => {
+                    let closed = msg.is_none();
+                    shell_backlog.push_back(msg);
+                    if closed {
+                        // The shell already ended; let the pump report it.
+                        break probe.await;
+                    }
+                }
+            }
+        }
+    };
+    let prompt_setup_supported = prompt_shell.is_some();
+
     tracing::info!(
         "[SESSION_START] id={} stage=terminal-ready elapsed_ms={}",
         session.id,
@@ -1892,6 +2641,11 @@ async fn run_session(
         session.user,
         session.host
     )));
+    if let Some(warning) = x11_warning {
+        let _ = events.send(SessionEvent::Output(format!(
+            "\r\n[meatshell] {warning}\r\n"
+        )));
+    }
 
     // Whether we have already injected the PROMPT_COMMAND setup.
     // We wait for the first non-empty data chunk (the initial shell prompt)
@@ -2006,10 +2760,40 @@ async fn run_session(
     // Process sampling has its own channel. The broader resource command above
     // includes probes such as `df` which can block indefinitely on a stale NFS
     // mount; that must not leave dead PIDs frozen in the process window.
-    const PROC_CMD: &[u8] = b"PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH; while :; do echo __ME__; id -un 2>/dev/null; echo __PS__; ps -eo pid,user:32,pcpu,pmem,args --sort=-pcpu 2>/dev/null | head -n 41 | cut -c -200; echo __PSTICK__; sleep 2; done\n";
+    //
+    // The lightweight sampler is the original one: top 40 by CPU, no socket
+    // table. The detailed sampler (used only while the process window is open)
+    // adds `rss` for the MB column, enough rows for name/PID/port search, and a
+    // listening-socket table mapped to PIDs. `ss` is preferred, `netstat` is the
+    // portable fallback on older hosts.
+    const PROC_CMD_LIGHT: &[u8] = b"PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH; while :; do echo __ME__; id -un 2>/dev/null; echo __PS__; ps -eo pid,user:32,pcpu,pmem,args --sort=-pcpu 2>/dev/null | head -n 41 | cut -c -200; echo __PSTICK__; sleep 2; done\n";
+    const PROC_CMD_DETAIL: &[u8] = b"PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH; while :; do echo __ME__; id -un 2>/dev/null; echo __PS__; ps -eo pid,user:32,pcpu,pmem,rss,args --sort=-pcpu,-rss 2>/dev/null | head -n 161 | cut -c -200; echo __PORTS__; { ss -tulpnH 2>/dev/null || ss -tulpn 2>/dev/null || netstat -tulpn 2>/dev/null; } | head -n 400; echo __PSTICK__; sleep 2; done\n";
+    // GPU sampling is its own channel: `nvidia-smi` can block for seconds while
+    // the driver initialises, and that must never delay CPU/memory/network
+    // samples. If the host has no NVIDIA tooling the channel exits immediately
+    // and the UI simply hides the GPU row.
+    //
+    // Path: distro packages land in `/usr/bin`, but NVIDIA container images also
+    // ship the tool in `/usr/local/nvidia/bin`, and some hosts expose it through
+    // `/usr/local/bin`; search all of them before giving up. `timeout` is only a
+    // guard against a wedged driver, so a slim image without coreutils still
+    // gets samples (the query just runs uncapped).
+    const GPU_CMD: &[u8] = b"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/nvidia/bin; export PATH; command -v nvidia-smi >/dev/null 2>&1 || exit 0; while :; do echo __GPU__; if command -v timeout >/dev/null 2>&1; then timeout 2 nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null || true; else nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null || true; fi; echo __GSTICK__; sleep 3; done\n";
     let mut proc_channel: Option<Channel<Msg>> = None;
     let mut sys_channel: Option<Channel<Msg>> = None;
+    let mut gpu_channel: Option<Channel<Msg>> = None;
     let mut proc_buf = String::new();
+    let mut gpu_buf = String::new();
+    // `nvidia-smi` can be installed while the driver is unusable (VM, dual
+    // boot). It is far heavier than `ps`, so after this many empty frames in a
+    // row the GPU channel is closed instead of being spawned every tick.
+    const GPU_EMPTY_FRAME_LIMIT: u32 = 3;
+    let mut gpu_empty_frames: u32 = 0;
+    // A driver that is mid-upgrade or just rebound (NVML version mismatch,
+    // module reload) starts returning samples again without any user action, so
+    // a closed GPU channel is retried instead of staying dead until reconnect.
+    const GPU_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+    let mut gpu_retry_deadline: Option<tokio::time::Instant> = None;
 
     // --- Port forwarding / tunnels (#56) --------------------------------
     // The handle is shared between the shell and listener tasks. A short async
@@ -2028,6 +2812,16 @@ async fn run_session(
         .pending()
         .map(|kind| auxiliary_started_at + kind.delay());
     let mut resource_monitoring = true;
+    // Detailed process sampling (extra rows + listening ports) is opt-in and
+    // driven by the process window, which is the only consumer of that data.
+    let mut process_detail = initial_process_detail;
+    let proc_command = |detail: bool| -> &'static [u8] {
+        if detail {
+            PROC_CMD_DETAIL
+        } else {
+            PROC_CMD_LIGHT
+        }
+    };
     let mut first_terminal_output = true;
     for (idx, f) in session.forwards.iter().enumerate() {
         let id = if f.id.is_empty() {
@@ -2055,6 +2849,7 @@ async fn run_session(
     let terminal_encoder = crate::terminal::TerminalEncoding::new(&session.encoding);
     let mut trigger_engine = TriggerEngine::new(&session.triggers);
     let mut cwd_tracker = CwdTracker::new(prompt_setup_supported);
+    let mut interrupt_epoch = 0u64;
 
     // --- Main pump ------------------------------------------------------
     loop {
@@ -2074,14 +2869,21 @@ async fn run_session(
                     // the shell has been quiet at a prompt-like row for
                     // PROMPT_SETUP_SETTLE, so its line editor gets the command.
                     prompt_injected = true;
-                    suppress_echo = true;
-                    suppress_deadline = Some(tokio::time::Instant::now() + PROMPT_SETUP_TIMEOUT);
                     setup_current_line.clear();
                     // The shell prints its prompt again once the setup returns.
                     // Clear the copy already on screen so it isn't drawn twice
                     // (the echoed command in between is buffered and dropped).
                     let _ = events.send(SessionEvent::Output("\r\x1b[2K".into()));
-                    let _ = channel.data(prompt_setup.as_bytes()).await;
+                    if channel.data(prompt_setup.as_bytes()).await.is_ok() {
+                        suppress_echo = true;
+                        suppress_deadline = Some(tokio::time::Instant::now() + PROMPT_SETUP_TIMEOUT);
+                        tracing::info!("[SESSION_START] id={} stage=shell-setup-sent", session.id);
+                    } else {
+                        tracing::warn!(
+                            "[SESSION_START] id={} stage=shell-setup reason=write-failed",
+                            session.id
+                        );
+                    }
                 }
                 // Otherwise keep waiting: the next output chunk re-arms the
                 // deadline. If the row never looks like a prompt the session
@@ -2097,7 +2899,7 @@ async fn run_session(
                 if suppress_echo {
                     suppress_echo = false;
                     tracing::warn!(
-                        "[SESSION_START] id={} shell integration setup did not complete within {:?}; showing output without it",
+                        "[SESSION_START] id={} stage=shell-setup reason=ready-timeout shell integration setup did not complete within {:?}; showing output without it",
                         session.id,
                         PROMPT_SETUP_TIMEOUT
                     );
@@ -2125,7 +2927,10 @@ async fn run_session(
                             open_auxiliary_channel(&handle, MON_CMD, "monitor").await
                         }
                         AuxiliaryChannelKind::Processes if resource_monitoring => {
-                            open_auxiliary_channel(&handle, PROC_CMD, "process monitor").await
+                            open_auxiliary_channel(&handle, proc_command(process_detail), "process monitor").await
+                        }
+                        AuxiliaryChannelKind::Gpu if resource_monitoring => {
+                            open_auxiliary_channel(&handle, GPU_CMD, "gpu monitor").await
                         }
                         AuxiliaryChannelKind::SystemInfo => {
                             open_auxiliary_channel(&handle, SYS_CMD, "system-info").await
@@ -2137,6 +2942,7 @@ async fn run_session(
                     match kind {
                         AuxiliaryChannelKind::Resources => mon_channel = auxiliary_channel,
                         AuxiliaryChannelKind::Processes => proc_channel = auxiliary_channel,
+                        AuxiliaryChannelKind::Gpu => gpu_channel = auxiliary_channel,
                         AuxiliaryChannelKind::SystemInfo => sys_channel = auxiliary_channel,
                     }
                     auxiliary_startup.complete();
@@ -2174,6 +2980,28 @@ async fn run_session(
                             }
                         }
                         cwd_tracker.input(&bytes);
+                        let is_interrupt = input_contains_interrupt(&bytes);
+                        let bytes = terminal_encoder.encode(&bytes);
+                        if let Err(err) = channel.data(&bytes[..]).await {
+                            let _ = events.send(SessionEvent::Closed(format!("{}: {err}", t("写入失败", "write failed"))));
+                            break;
+                        }
+                        if is_interrupt {
+                            interrupt_epoch = interrupt_epoch.saturating_add(1);
+                            let _ = events.send(SessionEvent::InterruptEpoch(interrupt_epoch));
+                        }
+                    }
+                    Some(SessionCommand::TerminalReply { bytes, epoch }) => {
+                        if !should_forward_terminal_reply(epoch, interrupt_epoch) {
+                            tracing::debug!(
+                                reply_epoch = epoch,
+                                interrupt_epoch,
+                                len = bytes.len(),
+                                "dropping stale terminal reply after Ctrl+C"
+                            );
+                            continue;
+                        }
+                        tracing::debug!("ssh terminal reply len={} bytes", bytes.len());
                         let bytes = terminal_encoder.encode(&bytes);
                         if let Err(err) = channel.data(&bytes[..]).await {
                             let _ = events.send(SessionEvent::Closed(format!("{}: {err}", t("写入失败", "write failed"))));
@@ -2195,8 +3023,17 @@ async fn run_session(
                             if let Some(processes) = proc_channel.take() {
                                 let _ = processes.close().await;
                             }
+                            if let Some(gpu) = gpu_channel.take() {
+                                let _ = gpu.close().await;
+                            }
                             mon_buf.clear();
                             proc_buf.clear();
+                            gpu_buf.clear();
+                            gpu_empty_frames = 0;
+                            gpu_retry_deadline = None;
+                            // Hide the row immediately instead of leaving the
+                            // last sample on screen.
+                            let _ = events.send(SessionEvent::GpuStats { gpus: Vec::new() });
                         } else {
                             match handle.lock().await.channel_open_session().await {
                                 Ok(monitor) => {
@@ -2208,15 +3045,45 @@ async fn run_session(
                             }
                             match handle.lock().await.channel_open_session().await {
                                 Ok(processes) => {
-                                    if processes.exec(true, PROC_CMD).await.is_ok() {
+                                    if processes.exec(true, proc_command(process_detail)).await.is_ok() {
                                         proc_channel = Some(processes);
                                     }
                                 }
                                 Err(error) => tracing::warn!("process monitor resume failed: {error}"),
                             }
+                            gpu_channel =
+                                open_auxiliary_channel(&handle, GPU_CMD, "gpu monitor").await;
+                            gpu_empty_frames = 0;
+                            gpu_retry_deadline = None;
                             prev_cpu = None;
                             prev_net.clear();
                             prev_net_at = std::time::Instant::now();
+                        }
+                    }
+                    Some(SessionCommand::SetProcessDetail(detail)) => {
+                        if detail == process_detail || session.disable_shell_integration {
+                            continue;
+                        }
+                        process_detail = detail;
+                        // The flag alone is enough while monitoring is paused
+                        // or the auxiliary startup has not opened the process
+                        // channel yet (it builds its command from the flag).
+                        if !resource_monitoring || proc_channel.is_none() {
+                            continue;
+                        }
+                        if let Some(processes) = proc_channel.take() {
+                            let _ = processes.close().await;
+                        }
+                        proc_buf.clear();
+                        match handle.lock().await.channel_open_session().await {
+                            Ok(processes) => {
+                                if processes.exec(true, proc_command(process_detail)).await.is_ok() {
+                                    proc_channel = Some(processes);
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!("process sampler switch failed: {error}")
+                            }
                         }
                     }
                     Some(SessionCommand::AddTunnel { id, forward }) => {
@@ -2268,7 +3135,14 @@ async fn run_session(
                     }
                 }
             }
-            msg = channel.wait() => {
+            // Shell output read during the probe (#644) comes first. A replayed
+            // message is ready on the first poll, so select! always takes it.
+            msg = async {
+                match shell_backlog.pop_front() {
+                    Some(msg) => msg,
+                    None => channel.wait().await,
+                }
+            } => {
                 match msg {
                     Some(ChannelMsg::Data { data }) => {
                         // Route the two ZMODEM handshakes in opposite directions:
@@ -2400,12 +3274,13 @@ async fn run_session(
                         // buffer remains bounded while preserving split markers.
                         let mut text = if suppress_echo {
                             echo_buf.push_str(&chunk);
-                        if let Some(tail) = take_after_prompt_setup_done(&mut echo_buf) {
-                            suppress_echo = false;
-                            suppress_deadline = None;
-                            late_prompt_echo_pending = false;
-                            tail
-                        } else {
+                            if let Some(tail) = take_after_prompt_setup_done(&mut echo_buf) {
+                                suppress_echo = false;
+                                suppress_deadline = None;
+                                late_prompt_echo_pending = false;
+                                tracing::info!("[SESSION_START] id={} stage=shell-setup-ready", session.id);
+                                tail
+                            } else {
                                 bound_prompt_setup_echo(&mut echo_buf);
                                 continue; // keep buffering; show nothing yet
                             }
@@ -2604,6 +3479,75 @@ async fn run_session(
                     _ => {}
                 }
             }
+            gpu_msg = async {
+                match gpu_channel.as_mut() {
+                    Some(ch) => ch.wait().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match gpu_msg {
+                    Some(ChannelMsg::Data { data }) => {
+                        gpu_buf.push_str(&String::from_utf8_lossy(&data));
+                        while let Some(idx) = gpu_buf.find("__GSTICK__") {
+                            let block = gpu_buf[..idx].to_string();
+                            gpu_buf = gpu_buf[idx + "__GSTICK__".len()..]
+                                .trim_start_matches(['\r', '\n'])
+                                .to_string();
+                            let gpus = parse_gpu_block(&block);
+                            if gpus.is_empty() {
+                                gpu_empty_frames = gpu_empty_frames.saturating_add(1);
+                            } else {
+                                gpu_empty_frames = 0;
+                            }
+                            let _ = events.send(SessionEvent::GpuStats { gpus });
+                        }
+                        if gpu_empty_frames >= GPU_EMPTY_FRAME_LIMIT {
+                            // nvidia-smi present but no usable driver (NVML
+                            // version mismatch, driver upgrade, module reload):
+                            // stop spawning it every frame, but schedule a retry
+                            // so a recovering driver reappears on its own.
+                            if let Some(gpu) = gpu_channel.take() {
+                                let _ = gpu.close().await;
+                            }
+                            gpu_empty_frames = 0;
+                            gpu_retry_deadline =
+                                Some(tokio::time::Instant::now() + GPU_RETRY_DELAY);
+                            tracing::debug!(
+                                "[GPU] no usable sample; retrying in {:?}",
+                                GPU_RETRY_DELAY
+                            );
+                        }
+                        // A GPU frame is a few hundred bytes; 64 KiB is a
+                        // generous ceiling for a server that never terminates
+                        // a sample.
+                        const GPU_BUF_CAP: usize = 1 << 16;
+                        if gpu_buf.len() > GPU_BUF_CAP {
+                            gpu_buf.clear();
+                        }
+                    }
+                    Some(ChannelMsg::Close) | None => {
+                        gpu_channel = None;
+                        // No nvidia-smi on the host, or the channel died:
+                        // clear the row rather than showing a stale sample.
+                        let _ = events.send(SessionEvent::GpuStats { gpus: Vec::new() });
+                    }
+                    _ => {}
+                }
+            }
+            _ = async {
+                match gpu_retry_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                gpu_retry_deadline = None;
+                if resource_monitoring {
+                    gpu_channel =
+                        open_auxiliary_channel(&handle, GPU_CMD, "gpu monitor").await;
+                    gpu_empty_frames = 0;
+                    tracing::debug!("[GPU] retrying nvidia-smi channel");
+                }
+            }
         }
     }
 
@@ -2626,31 +3570,125 @@ async fn run_session(
 }
 
 fn parse_process_block(block: &str) -> (String, Vec<ProcInfo>) {
-    const MAX_PROCESS_ENTRIES: usize = 64;
+    // The sampler streams up to 160 rows; accept more than the old 40-row cap
+    // so name/port searches can reach idle daemons too, while still bounding a
+    // hostile server's output.
+    const MAX_STREAMED_PROCESSES: usize = 200;
     enum Section {
         None,
         User,
         Processes,
+        Ports,
     }
     let mut section = Section::None;
     let mut current_user = String::new();
     let mut procs = Vec::new();
+    let mut ports_by_pid: std::collections::HashMap<u32, Vec<u16>> = std::collections::HashMap::new();
+    let mut port_entries = 0usize;
     for line in block.lines().map(str::trim).filter(|line| !line.is_empty()) {
         match line {
             "__ME__" => section = Section::User,
             "__PS__" => section = Section::Processes,
+            "__PORTS__" => section = Section::Ports,
             _ => match section {
                 Section::User if current_user.is_empty() => current_user = line.to_string(),
-                Section::Processes if procs.len() < MAX_PROCESS_ENTRIES => {
+                Section::Processes if procs.len() < MAX_STREAMED_PROCESSES => {
                     if let Some(process) = parse_ps_line(line) {
                         procs.push(process);
+                    }
+                }
+                Section::Ports if port_entries < 400 => {
+                    if let Some((pid, port)) = parse_listen_line(line) {
+                        let ports = ports_by_pid.entry(pid).or_default();
+                        if ports.len() < 16 && !ports.contains(&port) {
+                            ports.push(port);
+                            port_entries += 1;
+                        }
                     }
                 }
                 _ => {}
             },
         }
     }
+    for process in &mut procs {
+        if let Some(ports) = ports_by_pid.remove(&process.pid) {
+            process.ports = ports;
+        }
+    }
     (current_user, procs)
+}
+
+/// Parse one GPU sample block (one `nvidia-smi --query-gpu` run per frame).
+/// Empty when the host has no NVIDIA tooling or the query failed.
+fn parse_gpu_block(block: &str) -> Vec<GpuSample> {
+    // A real machine has at most a few dozen GPUs; a hostile server must not be
+    // able to flood the sidebar with fabricated rows (#27).
+    const MAX_GPU_ENTRIES: usize = 32;
+    let mut gpus = Vec::new();
+    for line in block.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if gpus.len() >= MAX_GPU_ENTRIES {
+            break;
+        }
+        // `--format=csv,noheader` should not emit a header, but tolerate one.
+        if line.starts_with('#') || line.starts_with("index,") {
+            continue;
+        }
+        if let Some(gpu) = parse_gpu_line(line) {
+            gpus.push(gpu);
+        }
+    }
+    gpus
+}
+
+/// Parse one `nvidia-smi --format=csv,noheader,nounits` row:
+/// `index, name, utilization.gpu, memory.used, memory.total`.
+/// Unsupported fields (`[N/A]`, `N/A`, `[Not Supported]`) become `None` so a
+/// vGPU that only reports memory still gets a row.
+fn parse_gpu_line(line: &str) -> Option<GpuSample> {
+    let mut fields = line.split(',');
+    let index: u32 = fields.next()?.trim().parse().ok()?;
+    let name = fields.next()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let utilization = fields.next().and_then(parse_gpu_percent);
+    let mem_used_mib = fields.next().and_then(parse_gpu_mib);
+    let mem_total_mib = fields.next().and_then(parse_gpu_mib);
+    if utilization.is_none() && mem_used_mib.is_none() && mem_total_mib.is_none() {
+        return None;
+    }
+    Some(GpuSample {
+        index,
+        name: name.to_string(),
+        utilization,
+        mem_used_mib,
+        mem_total_mib,
+    })
+}
+
+fn gpu_field_missing(raw: &str) -> bool {
+    let value = raw.trim();
+    value.is_empty()
+        || value.eq_ignore_ascii_case("n/a")
+        || value.eq_ignore_ascii_case("[n/a]")
+        || value.eq_ignore_ascii_case("[not supported]")
+}
+
+fn parse_gpu_percent(raw: &str) -> Option<f32> {
+    if gpu_field_missing(raw) {
+        return None;
+    }
+    raw.trim()
+        .parse::<f32>()
+        .ok()
+        .map(|percent| (percent / 100.0).clamp(0.0, 1.0))
+}
+
+fn parse_gpu_mib(raw: &str) -> Option<u64> {
+    if gpu_field_missing(raw) {
+        return None;
+    }
+    raw.trim().parse().ok()
 }
 
 /// Parse one monitor sample (a block of `/proc/stat` cpu line + `/proc/meminfo`
@@ -3023,17 +4061,29 @@ fn build_system_details(
     }
 }
 
-/// Parse one `ps -eo pid,user,pcpu,pmem,args` line into a [`ProcInfo`]. The
+/// Parse one `ps -eo pid,user,pcpu,pmem,rss,args` line into a [`ProcInfo`]. The
 /// header row (`PID` is not numeric) and any malformed line yield `None`.
-/// `args` (everything past the four fixed columns) keeps internal spacing
-/// collapsed — fine for a display-only command column.
+/// `args` (everything past the fixed columns) keeps internal spacing collapsed
+/// — fine for a display-only command column. Samples from hosts whose `ps`
+/// lacks `rss` still parse: the token after `pmem` is treated as the start of
+/// the command when it is not numeric.
 fn parse_ps_line(line: &str) -> Option<ProcInfo> {
     let mut it = line.split_whitespace();
     let pid: u32 = it.next()?.parse().ok()?;
     let user = it.next()?.to_string();
     let cpu: f32 = it.next()?.parse().ok()?;
     let mem: f32 = it.next()?.parse().ok()?;
-    let command = it.collect::<Vec<_>>().join(" ");
+    let token = it.next()?;
+    let (rss_kib, command) = match token.parse::<u64>() {
+        Ok(rss) => (rss, it.collect::<Vec<_>>().join(" ")),
+        Err(_) => (
+            0,
+            std::iter::once(token)
+                .chain(it)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+    };
     if command.is_empty() {
         return None;
     }
@@ -3042,8 +4092,33 @@ fn parse_ps_line(line: &str) -> Option<ProcInfo> {
         user,
         cpu,
         mem,
+        mem_mb: rss_kib as f32 / 1024.0,
         command,
+        ports: Vec::new(),
     })
+}
+
+/// Parse one listening-socket row from `ss -tulpn(H)` or `netstat -tulpn` into
+/// `(pid, port)`. Both formats put the local address in a different column, so
+/// the parser keys off the `pid=` marker (`ss`) versus the trailing
+/// `pid/program` field (`netstat`). Rows without an owning PID (kernels,
+/// unprivileged sockets) yield `None`.
+fn parse_listen_line(line: &str) -> Option<(u32, u16)> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let (pid, local) = if let Some(idx) = line.find("pid=") {
+        let digits: String = line[idx + "pid=".len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        (digits.parse::<u32>().ok()?, *fields.get(4)?)
+    } else {
+        let last = fields.last()?;
+        let (pid, _program) = last.split_once('/')?;
+        (pid.parse::<u32>().ok()?, *fields.get(3)?)
+    };
+    // Strip the address part; IPv4 "0.0.0.0:3306", IPv6 "[::]:22", wildcard "*".
+    let port = local.rsplit(':').next()?.parse::<u16>().ok()?;
+    (port > 0).then_some((pid, port))
 }
 
 /// Parse one `df -kP` data line into `(mount, available_bytes, total_bytes)`.
@@ -3153,7 +4228,7 @@ where
     for _ in 0..16 {
         match res {
             Kb::Success => return Ok(true),
-            Kb::Failure => return Ok(false),
+            Kb::Failure { .. } => return Ok(false),
             Kb::InfoRequest { prompts, .. } => {
                 let mut responses = Vec::with_capacity(prompts.len());
                 for p in &prompts {
@@ -3212,6 +4287,7 @@ pub(crate) struct ClientHandler {
     pub(crate) host: String,
     pub(crate) port: u16,
     pub(crate) remote_forwards: RemoteForwardMap,
+    pub(crate) x11_state: X11RuntimeState,
     pub(crate) events: UnboundedSender<SessionEvent>,
     host_key_wait: HostKeyWait,
 }
@@ -3220,6 +4296,19 @@ impl HandshakeHandler for ClientHandler {
     fn host_key_wait(&self) -> &HostKeyWait {
         &self.host_key_wait
     }
+}
+
+/// OpenSSH's default `RequiredRSASize`. ssh-key 0.7 verifies RSA keys of any
+/// size, so older servers with 1024-bit host keys connect again (#564), but a
+/// key small enough to factor is still refused, as OpenSSH does.
+const MIN_RSA_HOST_KEY_BITS: usize = 1024;
+
+/// Modulus size of an RSA key, `None` for other key types.
+fn rsa_key_bits(key: &PublicKey) -> Option<usize> {
+    // Exact bit length; ssh-key's `key_size()` rounds up to whole bytes.
+    let n = key.key_data().rsa()?.n().as_positive_bytes()?;
+    let first = *n.first()?;
+    Some(n.len() * 8 - first.leading_zeros() as usize)
 }
 
 /// Shared host-key check used by both the shell and SFTP connections: trust a
@@ -3234,6 +4323,14 @@ pub(crate) async fn verify_host_key(
     host_key_wait: &HostKeyWait,
 ) -> bool {
     use crate::ssh::HostKeyStatus;
+    if let Some(bits) = rsa_key_bits(key).filter(|&bits| bits < MIN_RSA_HOST_KEY_BITS) {
+        tracing::warn!("{host}:{port} offered a {bits}-bit RSA host key");
+        let _ = events.send(SessionEvent::Status(format!(
+            "{} ({bits} bit, < {MIN_RSA_HOST_KEY_BITS})",
+            t("服务器的 RSA 主机密钥太短，已拒绝连接", "The server's RSA host key is too short; connection refused"),
+        )));
+        return false;
+    }
     match crate::ssh::known_hosts::verify(host, port, key) {
         HostKeyStatus::Match => true,
         status => {
@@ -3307,7 +4404,6 @@ pub(crate) async fn resolve_credentials(
     }
 }
 
-#[async_trait]
 impl Handler for ClientHandler {
     type Error = russh::Error;
 
@@ -3343,12 +4439,24 @@ impl Handler for ClientHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        // A host certificate carries the server's key inside a CA-signed blob.
+        // There is nothing in known_hosts to compare it against, and trusting the
+        // chain instead would silently downgrade host verification, so it is
+        // refused with a message rather than accepted.
+        let PublicKeyOrCertificate::PublicKey { key, .. } = server_public_key else {
+            tracing::warn!(
+                host = %self.host,
+                port = self.port,
+                "SSH server presented a host certificate; only plain host keys are supported"
+            );
+            return Ok(false);
+        };
         Ok(verify_host_key(
             &self.host,
             self.port,
-            server_public_key,
+            key,
             &self.events,
             &self.host_key_wait,
         )
@@ -3374,6 +4482,7 @@ impl Handler for ClientHandler {
         connected_port: u32,
         _originator_address: &str,
         _originator_port: u32,
+        reply: ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         let target = self
@@ -3382,6 +4491,15 @@ impl Handler for ClientHandler {
             .unwrap()
             .get(&connected_port)
             .cloned();
+        // Nothing to splice into: refuse instead of leaving the server waiting.
+        if target.is_none() {
+            reply
+                .reject(ChannelOpenFailure::ConnectFailed)
+                .await;
+            tracing::warn!("forwarded-tcpip on {connected_address}:{connected_port} with no mapping");
+            return Ok(());
+        }
+        reply.accept().await;
         let events = self.events.clone();
         let bind = connected_address.to_string();
         tokio::spawn(async move {
@@ -3403,6 +4521,184 @@ impl Handler for ClientHandler {
         });
         Ok(())
     }
+
+    async fn server_channel_open_x11(
+        &mut self,
+        channel: Channel<Msg>,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        let auth = if self.x11_state.active.load(Ordering::Acquire) {
+            self.x11_state.auth.lock().unwrap().clone()
+        } else {
+            None
+        };
+        let Some(auth) = auth else {
+            tracing::warn!(
+                "rejected unsolicited x11 channel open from {}:{}",
+                self.host,
+                self.port
+            );
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        reply.accept().await;
+
+        match auth.target.clone() {
+            X11Target::Unix(path) => {
+                #[cfg(unix)]
+                {
+                    tokio::spawn(async move {
+                        forward_x11_channel(
+                            channel,
+                            auth,
+                            &path,
+                            tokio::net::UnixStream::connect(&path),
+                        )
+                        .await;
+                    });
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = path;
+                    tokio::spawn(async move {
+                        let _ = channel.close().await;
+                    });
+                }
+            }
+            X11Target::Tcp { host, port } => {
+                tokio::spawn(async move {
+                    let label = format!("{host}:{port}");
+                    forward_x11_channel(
+                        channel,
+                        auth,
+                        &label,
+                        tokio::net::TcpStream::connect((host.as_str(), port)),
+                    )
+                    .await;
+                });
+            }
+        }
+
+        Ok(())
+    }
+}
+
+async fn forward_x11_channel<S, F>(
+    channel: Channel<Msg>,
+    auth: X11AuthMaterial,
+    target_label: &str,
+    connect_fut: F,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: std::future::Future<Output = std::io::Result<S>>,
+{
+    forward_x11_stream(channel.into_stream(), auth, target_label, connect_fut).await;
+}
+
+async fn forward_x11_stream<R, S, F>(
+    mut remote: R,
+    auth: X11AuthMaterial,
+    target_label: &str,
+    connect_fut: F,
+) where
+    R: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: std::future::Future<Output = std::io::Result<S>>,
+{
+    let initial_payload = match tokio::time::timeout(
+        super::connection::SSH_NETWORK_TIMEOUT,
+        read_and_rewrite_x11_setup(&mut remote, &auth),
+    )
+    .await
+    {
+        Ok(Ok(payload)) => payload,
+        Ok(Err(e)) => {
+            tracing::warn!("rejected x11 connection: {e:#}");
+            let _ = remote.shutdown().await;
+            return;
+        }
+        Err(_) => {
+            tracing::warn!("timed out waiting for x11 client setup packet");
+            let _ = remote.shutdown().await;
+            return;
+        }
+    };
+
+    match connect_fut.await {
+        Ok(mut local) => {
+            if let Err(e) = local.write_all(&initial_payload).await {
+                tracing::warn!("failed to write x11 setup to {target_label}: {e}");
+                let _ = remote.shutdown().await;
+                return;
+            }
+            let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+        }
+        Err(e) => {
+            tracing::warn!("failed to connect to {target_label}: {e}");
+            let _ = remote.shutdown().await;
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum X11Target {
+    Unix(String),
+    Tcp { host: String, port: u16 },
+}
+
+fn resolve_x11_target(
+    parsed: &ParsedDisplay,
+    prefer_unix_socket: bool,
+) -> std::result::Result<X11Target, String> {
+    if prefer_unix_socket {
+        match parsed.protocol.as_deref() {
+            Some("unix") => {
+                let path = if parsed.host.is_empty() {
+                    format!("/tmp/.X11-unix/X{}", parsed.display)
+                } else {
+                    parsed.host.clone()
+                };
+                return Ok(X11Target::Unix(path));
+            }
+            None if parsed.host.is_empty() => {
+                return Ok(X11Target::Unix(format!(
+                    "/tmp/.X11-unix/X{}",
+                    parsed.display
+                )));
+            }
+            _ => {}
+        }
+    }
+
+    match parsed.protocol.as_deref() {
+        None | Some("tcp") | Some("inet") | Some("inet6") => {
+            let port = 6000u16
+                .checked_add(parsed.display)
+                .ok_or_else(|| format!("display number {} overflows TCP port", parsed.display))?;
+            let trimmed_host = parsed
+                .host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(parsed.host.as_str());
+            let host = if trimmed_host.is_empty() {
+                if parsed.protocol.as_deref() == Some("inet6") {
+                    "::1"
+                } else {
+                    "127.0.0.1"
+                }
+                .to_string()
+            } else {
+                trimmed_host.to_string()
+            };
+            Ok(X11Target::Tcp { host, port })
+        }
+        Some(protocol) => Err(format!("unsupported DISPLAY protocol: {protocol}")),
+    }
 }
 
 // Marker trait impl so `Arc<Handle<Handler>>` is nameable in external code.
@@ -3410,6 +4706,508 @@ impl Handler for ClientHandler {
 fn _assert_handle_send() {
     fn takes<T: Send>() {}
     takes::<Handle<ClientHandler>>();
+}
+
+#[cfg(test)]
+mod x11_target_tests {
+    use super::{
+        forward_x11_stream, read_and_rewrite_x11_setup, resolve_x11_target, x11_auth_lookup_params,
+        x11_get_auth_from_reader, x11_lookup_local_auth_with_env, x11_pad_len, x11_prepare_auth,
+        Ordering, X11AuthMaterial, X11RuntimeState, X11StateGuard, X11Target,
+    };
+    use std::io::Cursor;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use x11rb_protocol::parse_display::{parse_display, parse_display_with_file_exists_callback};
+    use x11rb_protocol::xauth::Family;
+
+    #[test]
+    fn empty_host_display_uses_unix_socket_on_unix_and_loopback_tcp_elsewhere() {
+        let parsed = parse_display(Some(":0.0")).unwrap();
+        assert_eq!(
+            resolve_x11_target(&parsed, true).unwrap(),
+            X11Target::Unix("/tmp/.X11-unix/X0".to_string())
+        );
+        assert_eq!(
+            resolve_x11_target(&parsed, false).unwrap(),
+            X11Target::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: 6000,
+            }
+        );
+    }
+
+    #[test]
+    fn unix_protocol_supports_explicit_path_and_display_number() {
+        let path_disp =
+            parse_display_with_file_exists_callback("/tmp/.X11-unix/X2", |_| true).unwrap();
+        assert_eq!(
+            resolve_x11_target(&path_disp, true).unwrap(),
+            X11Target::Unix("/tmp/.X11-unix/X2".to_string())
+        );
+        assert!(resolve_x11_target(&path_disp, false).is_err());
+
+        let unix_disp = parse_display(Some("unix/:3")).unwrap();
+        assert_eq!(
+            resolve_x11_target(&unix_disp, true).unwrap(),
+            X11Target::Unix("/tmp/.X11-unix/X3".to_string())
+        );
+    }
+
+    #[test]
+    fn tcp_localhost_ipv6_and_overflow_are_handled_safely() {
+        let local = parse_display(Some("localhost:10")).unwrap();
+        assert_eq!(
+            resolve_x11_target(&local, true).unwrap(),
+            X11Target::Tcp {
+                host: "localhost".to_string(),
+                port: 6010,
+            }
+        );
+
+        let v6 = parse_display(Some("[::1]:1.0")).unwrap();
+        assert_eq!(
+            resolve_x11_target(&v6, true).unwrap(),
+            X11Target::Tcp {
+                host: "::1".to_string(),
+                port: 6001,
+            }
+        );
+
+        let tcp = parse_display(Some("tcp/localhost:10")).unwrap();
+        assert_eq!(
+            resolve_x11_target(&tcp, false).unwrap(),
+            X11Target::Tcp {
+                host: "localhost".to_string(),
+                port: 6010,
+            }
+        );
+
+        let overflow = parse_display(Some(":60000")).unwrap();
+        assert!(resolve_x11_target(&overflow, false).is_err());
+    }
+
+    #[test]
+    fn auth_lookup_params_map_local_loopback_and_ip_addresses() {
+        let expected_hostname = hostname::get()
+            .unwrap()
+            .into_string()
+            .unwrap_or_default()
+            .into_bytes();
+
+        for local in [":0.0", "unix/:0", "localhost:10", "127.0.0.1:0", "[::1]:0"] {
+            let parsed = parse_display(Some(local)).unwrap();
+            let (family, addr) = x11_auth_lookup_params(&parsed).unwrap();
+            assert_eq!(family, Family::LOCAL, "display={local}");
+            assert_eq!(addr, expected_hostname, "display={local}");
+        }
+
+        let v4 = parse_display(Some("192.168.1.10:2")).unwrap();
+        assert_eq!(
+            x11_auth_lookup_params(&v4).unwrap(),
+            (Family::INTERNET, vec![192, 168, 1, 10])
+        );
+
+        let v6 = parse_display(Some("[fe80::1]:1")).unwrap();
+        let (v6_family, v6_addr) = x11_auth_lookup_params(&v6).unwrap();
+        assert_eq!(v6_family, Family::INTERNET6);
+        assert_eq!(v6_addr.len(), 16);
+    }
+
+    fn build_xauth_entry(family: u16, address: &[u8], display: &str, cookie: &[u8]) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&family.to_be_bytes());
+        data.extend_from_slice(&(address.len() as u16).to_be_bytes());
+        data.extend_from_slice(address);
+        data.extend_from_slice(&(display.len() as u16).to_be_bytes());
+        data.extend_from_slice(display.as_bytes());
+        data.extend_from_slice(&(b"MIT-MAGIC-COOKIE-1".len() as u16).to_be_bytes());
+        data.extend_from_slice(b"MIT-MAGIC-COOKIE-1");
+        data.extend_from_slice(&(cookie.len() as u16).to_be_bytes());
+        data.extend_from_slice(cookie);
+        data
+    }
+
+    #[test]
+    fn reads_matching_cookie_from_xauthority_reader() {
+        let data = build_xauth_entry(0, &[127, 0, 0, 1], "0", &[1, 2, 3, 4]);
+
+        let found =
+            x11_get_auth_from_reader(Cursor::new(&data), Family::INTERNET, &[127, 0, 0, 1], 0)
+                .unwrap();
+        assert_eq!(
+            found,
+            Some((b"MIT-MAGIC-COOKIE-1".to_vec(), vec![1, 2, 3, 4]))
+        );
+
+        let missing =
+            x11_get_auth_from_reader(Cursor::new(&data), Family::INTERNET, &[127, 0, 0, 1], 1)
+                .unwrap();
+        assert_eq!(missing, None);
+    }
+
+    #[test]
+    fn x11_prepare_auth_uses_spoofed_cookie_and_handles_missing_entries_or_files() {
+        let cookie = [
+            0xde, 0xad, 0xbe, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x20,
+            0x30, 0x40,
+        ];
+        let entry = build_xauth_entry(0, &[192, 168, 1, 10], "2", &cookie);
+        let path =
+            std::env::temp_dir().join(format!("meatshell-test-xauth-{}.bin", uuid::Uuid::new_v4()));
+        std::fs::write(&path, &entry).unwrap();
+
+        let parsed_match = parse_display(Some("192.168.1.10:2")).unwrap();
+        let target_match = resolve_x11_target(&parsed_match, cfg!(unix)).unwrap();
+        let auth = x11_prepare_auth(
+            parsed_match,
+            target_match.clone(),
+            path.to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        assert_eq!(auth.target, target_match);
+        assert_eq!(auth.real_protocol, b"MIT-MAGIC-COOKIE-1");
+        assert_eq!(auth.real_data, cookie);
+        assert_ne!(auth.fake_cookie, cookie);
+        assert_ne!(auth.fake_cookie, [0u8; 16]);
+
+        let parsed_miss = parse_display(Some("192.168.1.10:9")).unwrap();
+        let target_miss = resolve_x11_target(&parsed_miss, cfg!(unix)).unwrap();
+        let unmatched = x11_prepare_auth(
+            parsed_miss.clone(),
+            target_miss.clone(),
+            path.to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        assert_eq!(unmatched.target, target_miss);
+        assert!(unmatched.real_protocol.is_empty());
+        assert!(unmatched.real_data.is_empty());
+        assert_ne!(unmatched.fake_cookie, [0u8; 16]);
+
+        let _ = std::fs::remove_file(&path);
+        assert!(x11_prepare_auth(
+            parsed_miss,
+            target_miss,
+            path.to_string_lossy().into_owned()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn x11_lookup_local_auth_handles_missing_default_and_non_utf8_env() {
+        let parsed = parse_display(Some("192.168.1.10:2")).unwrap();
+
+        // Missing home directory degrades cleanly to Ok(None).
+        assert_eq!(
+            x11_lookup_local_auth_with_env(&parsed, "", None, None).unwrap(),
+            None
+        );
+
+        // Missing default ~/.Xauthority also degrades cleanly to Ok(None).
+        let temp_home =
+            std::env::temp_dir().join(format!("meatshell-test-home-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_home).unwrap();
+        assert_eq!(
+            x11_lookup_local_auth_with_env(&parsed, "", None, Some(temp_home.clone())).unwrap(),
+            None
+        );
+
+        // Present default ~/.Xauthority is read cleanly, and ~/ or ~\ expands using the same home dir.
+        let cookie = [0x55u8; 16];
+        let entry = build_xauth_entry(0, &[192, 168, 1, 10], "2", &cookie);
+        std::fs::write(temp_home.join(".Xauthority"), &entry).unwrap();
+        assert_eq!(
+            x11_lookup_local_auth_with_env(&parsed, "", None, Some(temp_home.clone())).unwrap(),
+            Some((b"MIT-MAGIC-COOKIE-1".to_vec(), cookie.to_vec()))
+        );
+        assert_eq!(
+            x11_lookup_local_auth_with_env(&parsed, "~/.Xauthority", None, Some(temp_home.clone()))
+                .unwrap(),
+            Some((b"MIT-MAGIC-COOKIE-1".to_vec(), cookie.to_vec()))
+        );
+        assert_eq!(
+            x11_lookup_local_auth_with_env(
+                &parsed,
+                "",
+                Some(std::ffi::OsStr::new("~\\.Xauthority")),
+                Some(temp_home.clone()),
+            )
+            .unwrap(),
+            Some((b"MIT-MAGIC-COOKIE-1".to_vec(), cookie.to_vec()))
+        );
+        let _ = std::fs::remove_dir_all(&temp_home);
+
+        // Non-UTF-8 XAUTHORITY env value must not panic on to_str().
+        #[cfg(unix)]
+        let non_utf8 = {
+            use std::os::unix::ffi::OsStringExt as _;
+            std::ffi::OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xff, b'x'])
+        };
+        #[cfg(windows)]
+        let non_utf8 = {
+            use std::os::windows::ffi::OsStringExt as _;
+            std::ffi::OsString::from_wide(&[b'Z' as u16, b':' as u16, b'\\' as u16, 0xD800])
+        };
+        assert!(
+            x11_lookup_local_auth_with_env(&parsed, "", Some(non_utf8.as_os_str()), None).is_err()
+        );
+    }
+
+    fn build_x11_setup_packet(
+        byte_order: u8,
+        proto_name: &[u8],
+        proto_data: &[u8],
+        trailing: &[u8],
+    ) -> Vec<u8> {
+        let enc = |v: u16| -> [u8; 2] {
+            if byte_order == b'B' {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let mut pkt = Vec::new();
+        pkt.push(byte_order);
+        pkt.push(0);
+        pkt.extend_from_slice(&enc(11));
+        pkt.extend_from_slice(&enc(0));
+        pkt.extend_from_slice(&enc(proto_name.len() as u16));
+        pkt.extend_from_slice(&enc(proto_data.len() as u16));
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.extend_from_slice(proto_name);
+        pkt.resize(
+            pkt.len() + (x11_pad_len(proto_name.len()) - proto_name.len()),
+            0,
+        );
+        pkt.extend_from_slice(proto_data);
+        pkt.resize(
+            pkt.len() + (x11_pad_len(proto_data.len()) - proto_data.len()),
+            0,
+        );
+        pkt.extend_from_slice(trailing);
+        pkt
+    }
+
+    #[tokio::test]
+    async fn rewrites_spoofed_cookie_in_little_endian_and_strips_when_no_local_auth() {
+        let fake = [0x11u8; 16];
+        let real = [0x99u8; 16];
+        let auth = X11AuthMaterial {
+            target: X11Target::Unix("/tmp/.X11-unix/X0".to_string()),
+            fake_cookie: fake,
+            real_protocol: b"MIT-MAGIC-COOKIE-1".to_vec(),
+            real_data: real.to_vec(),
+        };
+        let trailing = b"\x2b\x00\x01\x00";
+        let incoming = build_x11_setup_packet(b'l', b"MIT-MAGIC-COOKIE-1", &fake, trailing);
+        let expected = build_x11_setup_packet(b'l', b"MIT-MAGIC-COOKIE-1", &real, trailing);
+
+        // Deliver header and auth payload in small chunks across a duplex stream.
+        let (mut writer, mut reader) = tokio::io::duplex(256);
+        let write_task = tokio::spawn(async move {
+            writer.write_all(&incoming[..7]).await.unwrap();
+            writer.write_all(&incoming[7..20]).await.unwrap();
+            writer.write_all(&incoming[20..]).await.unwrap();
+            writer.shutdown().await.unwrap();
+        });
+        let rewritten = read_and_rewrite_x11_setup(&mut reader, &auth)
+            .await
+            .unwrap();
+        write_task.await.unwrap();
+        assert_eq!(rewritten, expected);
+
+        let no_local_auth = X11AuthMaterial {
+            target: X11Target::Unix("/tmp/.X11-unix/X0".to_string()),
+            fake_cookie: fake,
+            real_protocol: Vec::new(),
+            real_data: Vec::new(),
+        };
+        let incoming_be = build_x11_setup_packet(b'B', b"MIT-MAGIC-COOKIE-1", &fake, trailing);
+        let expected_be = build_x11_setup_packet(b'B', b"", b"", trailing);
+        let rewritten_be =
+            read_and_rewrite_x11_setup(&mut Cursor::new(incoming_be), &no_local_auth)
+                .await
+                .unwrap();
+        assert_eq!(rewritten_be, expected_be);
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_x11_cookie_protocol_or_header() {
+        let auth = X11AuthMaterial {
+            target: X11Target::Unix("/tmp/.X11-unix/X0".to_string()),
+            fake_cookie: [0x22u8; 16],
+            real_protocol: b"MIT-MAGIC-COOKIE-1".to_vec(),
+            real_data: vec![0x33u8; 16],
+        };
+
+        let wrong_cookie = build_x11_setup_packet(b'l', b"MIT-MAGIC-COOKIE-1", &[0x44u8; 16], &[]);
+        assert!(
+            read_and_rewrite_x11_setup(&mut Cursor::new(wrong_cookie), &auth)
+                .await
+                .is_err()
+        );
+
+        let wrong_proto = build_x11_setup_packet(b'l', b"XDM-AUTHORIZATION-1", &[0x22u8; 16], &[]);
+        assert!(
+            read_and_rewrite_x11_setup(&mut Cursor::new(wrong_proto), &auth)
+                .await
+                .is_err()
+        );
+
+        let bad_endian = build_x11_setup_packet(b'X', b"MIT-MAGIC-COOKIE-1", &[0x22u8; 16], &[]);
+        assert!(
+            read_and_rewrite_x11_setup(&mut Cursor::new(bad_endian), &auth)
+                .await
+                .is_err()
+        );
+
+        let mut oversized = vec![b'l', 0, 11, 0, 0, 0];
+        oversized.extend_from_slice(&20_000u16.to_le_bytes());
+        oversized.extend_from_slice(&16u16.to_le_bytes());
+        oversized.extend_from_slice(&[0, 0]);
+        assert!(
+            read_and_rewrite_x11_setup(&mut Cursor::new(oversized), &auth)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn x11_runtime_state_is_isolated_per_connection() {
+        let conn_a = X11RuntimeState::default();
+        let conn_b = X11RuntimeState::default();
+
+        assert!(!conn_a.active.load(Ordering::Relaxed));
+        assert!(conn_a.auth.lock().unwrap().is_none());
+        assert!(!conn_b.active.load(Ordering::Relaxed));
+        assert!(conn_b.auth.lock().unwrap().is_none());
+
+        let guard_a = X11StateGuard {
+            state: conn_a.clone(),
+        };
+        let _guard_b = X11StateGuard {
+            state: conn_b.clone(),
+        };
+
+        conn_a.active.store(true, Ordering::Release);
+        *conn_a.auth.lock().unwrap() = Some(X11AuthMaterial {
+            target: X11Target::Unix("/tmp/.X11-unix/X0".to_string()),
+            fake_cookie: [0xcc; 16],
+            real_protocol: b"MIT-MAGIC-COOKIE-1".to_vec(),
+            real_data: vec![0xdd; 16],
+        });
+        conn_b.active.store(true, Ordering::Release);
+        *conn_b.auth.lock().unwrap() = Some(X11AuthMaterial {
+            target: X11Target::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: 6010,
+            },
+            fake_cookie: [0xee; 16],
+            real_protocol: b"MIT-MAGIC-COOKIE-1".to_vec(),
+            real_data: vec![0xff; 16],
+        });
+
+        drop(guard_a);
+
+        assert!(!conn_a.active.load(Ordering::Acquire));
+        assert!(conn_a.auth.lock().unwrap().is_none());
+        assert!(conn_b.active.load(Ordering::Acquire));
+        assert_eq!(
+            conn_b.auth.lock().unwrap().as_ref().unwrap().fake_cookie,
+            [0xee; 16]
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_x11_stream_rewrites_setup_and_proxies_bidirectional_tcp() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let label = addr.to_string();
+
+        let fake = [0x12u8; 16];
+        let real = [0x9au8; 16];
+        let auth = X11AuthMaterial {
+            target: X11Target::Tcp {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+            },
+            fake_cookie: fake,
+            real_protocol: b"MIT-MAGIC-COOKIE-1".to_vec(),
+            real_data: real.to_vec(),
+        };
+
+        let trailing = b"\x01\x02\x03\x04";
+        let incoming_setup = build_x11_setup_packet(b'l', b"MIT-MAGIC-COOKIE-1", &fake, trailing);
+        let expected_setup = build_x11_setup_packet(b'l', b"MIT-MAGIC-COOKIE-1", &real, trailing);
+        let server_reply = b"X11_SERVER_OK";
+        let client_msg = b"X11_CLIENT_MSG";
+
+        let (mut channel_peer, forward_remote) = tokio::io::duplex(1024);
+        let auth_for_fwd = auth.clone();
+        let label_for_fwd = label.clone();
+        let forward_task = tokio::spawn(async move {
+            forward_x11_stream(
+                forward_remote,
+                auth_for_fwd,
+                &label_for_fwd,
+                tokio::net::TcpStream::connect(addr),
+            )
+            .await;
+        });
+
+        let server_task = tokio::spawn(async move {
+            let (mut local_sock, _) = listener.accept().await.unwrap();
+            let mut got_setup = vec![0u8; expected_setup.len()];
+            local_sock.read_exact(&mut got_setup).await.unwrap();
+            assert_eq!(got_setup, expected_setup);
+
+            local_sock.write_all(server_reply).await.unwrap();
+
+            let mut got_client = Vec::new();
+            local_sock.read_to_end(&mut got_client).await.unwrap();
+            assert_eq!(got_client, client_msg);
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            channel_peer.write_all(&incoming_setup).await.unwrap();
+
+            let mut got_reply = vec![0u8; server_reply.len()];
+            channel_peer.read_exact(&mut got_reply).await.unwrap();
+            assert_eq!(got_reply, server_reply);
+
+            channel_peer.write_all(client_msg).await.unwrap();
+            channel_peer.shutdown().await.unwrap();
+
+            server_task.await.unwrap();
+            forward_task.await.unwrap();
+        })
+        .await
+        .unwrap();
+
+        // Invalid spoofed cookie must drop before connecting to the local X11 listener.
+        let (mut bad_peer, bad_remote) = tokio::io::duplex(1024);
+        let connect_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let connect_called_clone = connect_called.clone();
+        let bad_setup = build_x11_setup_packet(b'l', b"MIT-MAGIC-COOKIE-1", &[0xffu8; 16], &[]);
+
+        let bad_forward = tokio::spawn(async move {
+            forward_x11_stream(bad_remote, auth, &label, async move {
+                connect_called_clone.store(true, Ordering::Release);
+                tokio::net::TcpStream::connect(addr).await
+            })
+            .await;
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            bad_peer.write_all(&bad_setup).await.unwrap();
+            bad_forward.await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(
+            !connect_called.load(Ordering::Acquire),
+            "rejected X11 setup must not connect to local X server"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3438,6 +5236,151 @@ mod keepalive_tests {
         // setting must still map to 1.
         assert_eq!(keepalive_params(true, 1, 0), (Some(Duration::from_secs(5)), 1));
         assert_eq!(keepalive_params(true, 99_999, 99), (Some(Duration::from_secs(300)), 9));
+    }
+}
+
+#[cfg(test)]
+mod prompt_probe_tests {
+    use super::{
+        feed_prompt_probe, read_prompt_probe, ChannelMsg, PromptShell, PROMPT_SHELL_PROBE,
+    };
+    use futures::{stream, StreamExt};
+    use tokio::time::{Duration, Instant};
+
+    #[test]
+    fn long_banner_and_marker_work_at_every_packet_boundary() {
+        for (reply, expected) in [
+            ("bash\n", Some(PromptShell::Bash)),
+            ("zsh\r\n", Some(PromptShell::Zsh)),
+            ("other\r\n", None),
+        ] {
+            let output = format!("{}__MEATSHELL_SHELL__:{reply}", "x".repeat(300));
+            for split in 0..=output.len() {
+                let (left, right) = output.as_bytes().split_at(split);
+                let mut tail = Vec::new();
+                let answer = feed_prompt_probe(&mut tail, left)
+                    .or_else(|| feed_prompt_probe(&mut tail, right));
+                assert_eq!(answer, Some(expected), "{reply:?} split at {split}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn echoed_probe_command_cannot_select_bash_before_the_real_reply() {
+        for (reply, expected) in [
+            ("__MEATSHELL_SHELL__:zsh\n", Some(PromptShell::Zsh)),
+            ("__MEATSHELL_SHELL__:other\n", None),
+            ("", None),
+        ] {
+            let messages = stream::iter([
+                ChannelMsg::Data {
+                    data: "x".repeat(300).into(),
+                },
+                ChannelMsg::ExtendedData {
+                    data: PROMPT_SHELL_PROBE.into(),
+                    ext: 1,
+                },
+                ChannelMsg::Data { data: reply.into() },
+                ChannelMsg::Close,
+            ]);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            assert_eq!(
+                read_prompt_probe(messages, deadline, "test").await,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn probe_waits_for_a_real_line_ending_before_accepting_a_shell() {
+        let mut tail = Vec::new();
+        assert_eq!(
+            feed_prompt_probe(&mut tail, b"__MEATSHELL_SHELL__:bash"),
+            None
+        );
+        assert_eq!(feed_prompt_probe(&mut tail, b"-disabled\n"), None);
+        assert_eq!(
+            feed_prompt_probe(&mut tail, b"__MEATSHELL_SHELL__:bash\\n\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn probe_bounds_unrecognized_output_and_checks_the_middle_of_large_packets() {
+        let mut tail = Vec::new();
+        assert_eq!(feed_prompt_probe(&mut tail, &vec![0xff; 65536]), None);
+        assert!(tail.len() < 32);
+        let output = format!(
+            "{}__MEATSHELL_SHELL__:zsh\n{}",
+            "a".repeat(4096),
+            "b".repeat(4096)
+        );
+        assert_eq!(
+            feed_prompt_probe(&mut tail, output.as_bytes()),
+            Some(Some(PromptShell::Zsh))
+        );
+    }
+
+    #[tokio::test]
+    async fn interleaved_stderr_does_not_break_stdout_and_eof_still_waits_for_close() {
+        let mut messages = [
+            ChannelMsg::Data {
+                data: "__MEATSHELL_".into(),
+            },
+            ChannelMsg::ExtendedData {
+                data: "login warning\n".into(),
+                ext: 1,
+            },
+            ChannelMsg::Data {
+                data: "SHELL__:bash\n".into(),
+            },
+            ChannelMsg::Eof,
+            ChannelMsg::Close,
+        ]
+        .into_iter();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let shell = read_prompt_probe(stream::iter(&mut messages), deadline, "test").await;
+        assert_eq!(shell, Some(PromptShell::Bash));
+        assert_eq!(messages.len(), 0, "must drain through CHANNEL_CLOSE");
+    }
+
+    #[tokio::test]
+    async fn rejected_exec_cannot_enable_setup_and_still_drains_the_channel() {
+        let mut messages = [
+            ChannelMsg::Failure,
+            ChannelMsg::Data {
+                data: "__MEATSHELL_SHELL__:bash\n".into(),
+            },
+            ChannelMsg::Close,
+        ]
+        .into_iter();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let shell = read_prompt_probe(stream::iter(&mut messages), deadline, "test").await;
+        assert_eq!(shell, None);
+        assert_eq!(messages.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn close_timeout_keeps_a_detected_shell_but_never_guesses_one() {
+        for (output, expected) in [
+            ("__MEATSHELL_SHELL__:bash\n", Some(PromptShell::Bash)),
+            ("__MEATSHELL_SHELL__:zsh\n", Some(PromptShell::Zsh)),
+            ("__MEATSHELL_SHELL__:other\n", None),
+            ("__MEATSHELL_SHELL__:ba", None),
+        ] {
+            let messages = stream::iter([ChannelMsg::ExtendedData {
+                data: output.into(),
+                ext: 1,
+            }])
+            .chain(stream::pending()); // Peer never sends Close.
+            let deadline = Instant::now() + Duration::from_millis(10);
+            let probe = read_prompt_probe(messages, deadline, "test");
+            let shell = tokio::time::timeout(Duration::from_secs(1), probe)
+                .await
+                .expect("probe must not block the PTY indefinitely");
+            assert!(Instant::now() >= deadline);
+            assert_eq!(shell, expected, "output: {output}");
+        }
     }
 }
 
@@ -3750,7 +5693,14 @@ mod prompt_setup_echo_tests {
     #[test]
     fn hidden_setup_echo_resynchronizes_the_prompt_cursor() {
         let prompt = "root@host:~# ";
-        let mut parser = crate::terminal::vt_parser(4, 80, 0);
+        // Build the parser directly: `crate::terminal` is the desktop module,
+        // while the headless build only keeps the transport helpers. This test
+        // exercises SSH prompt handling and should run in both builds.
+        let mut parser = vt100::Parser::new(
+            std::num::NonZeroU16::new(4).unwrap(),
+            std::num::NonZeroU16::new(80).unwrap(),
+            0,
+        );
         // The initial prompt is painted immediately before shell integration is
         // injected. The buffered setup echo must replace, not append to, it.
         parser.process(prompt.as_bytes());
@@ -3804,6 +5754,10 @@ mod auxiliary_startup_tests {
         startup.complete();
 
         assert_eq!(startup.begin(), Some(AuxiliaryChannelKind::Processes));
+        assert_eq!(startup.begin(), None);
+        startup.complete();
+
+        assert_eq!(startup.begin(), Some(AuxiliaryChannelKind::Gpu));
         assert_eq!(startup.begin(), None);
         startup.complete();
 
@@ -3865,7 +5819,9 @@ mod osc_command_tests {
 
 #[cfg(test)]
 mod monitor_hardening_tests {
-    use super::{parse_df_line, parse_monitor_block, parse_process_block};
+    use super::{
+        parse_df_line, parse_gpu_block, parse_gpu_line, parse_monitor_block, parse_process_block,
+    };
     use std::collections::HashMap;
     use std::time::Instant;
 
@@ -3876,6 +5832,44 @@ mod monitor_hardening_tests {
         let (_, avail, total) = parse_df_line(line).expect("parses");
         assert_eq!(avail, u64::MAX);
         assert_eq!(total, u64::MAX);
+    }
+
+    #[test]
+    fn gpu_line_parses_utilization_and_memory() {
+        let gpu = parse_gpu_line("0, NVIDIA GeForce RTX 4090, 87, 2048, 24576").expect("parses");
+        assert_eq!(gpu.index, 0);
+        assert_eq!(gpu.name, "NVIDIA GeForce RTX 4090");
+        assert_eq!(gpu.utilization, Some(0.87));
+        assert_eq!(gpu.mem_used_mib, Some(2048));
+        assert_eq!(gpu.mem_total_mib, Some(24576));
+    }
+
+    #[test]
+    fn gpu_line_keeps_memory_when_utilization_is_na() {
+        // vGPU/MIG drivers often report [N/A] for utilization but real memory.
+        let gpu = parse_gpu_line("1, NVIDIA A100, [N/A], 4096, 81920").expect("parses");
+        assert_eq!(gpu.utilization, None);
+        assert_eq!(gpu.mem_used_mib, Some(4096));
+        assert_eq!(gpu.mem_total_mib, Some(81920));
+    }
+
+    #[test]
+    fn gpu_block_caps_entries_and_skips_garbage() {
+        let mut block = String::from("index, name, utilization.gpu, memory.used, memory.total\n");
+        block.push_str("not a gpu row\n");
+        for i in 0..100 {
+            block.push_str(&format!("{i}, GPU {i}, 50, 1024, 2048\n"));
+        }
+        let gpus = parse_gpu_block(&block);
+        assert_eq!(gpus.len(), 32);
+        assert_eq!(gpus[0].index, 0);
+        assert_eq!(gpus[31].index, 31);
+    }
+
+    #[test]
+    fn gpu_block_is_empty_without_output() {
+        assert!(parse_gpu_block("").is_empty());
+        assert!(parse_gpu_block("__GPU__\n__GSTICK__").is_empty());
     }
 
     #[test]
@@ -3959,13 +5953,46 @@ mod monitor_hardening_tests {
     #[test]
     fn dedicated_process_block_reports_user_and_rows() {
         let (user, procs) = parse_process_block(
-            "__ME__\nalice\n__PS__\nPID USER %CPU %MEM COMMAND\n42 root 3.5 1.2 java -jar demo.jar\n",
+            "__ME__\nalice\n__PS__\nPID USER %CPU %MEM RSS COMMAND\n\
+             42 root 3.5 1.2 204800 java -jar demo.jar\n\
+             __PORTS__\n\
+             tcp LISTEN 0 128 0.0.0.0:3306 0.0.0.0:* users:((\"mysqld\",pid=42,fd=21))\n\
+             tcp LISTEN 0 128 [::]:80 [::]:* users:((\"nginx\",pid=43,fd=6))\n",
         );
         assert_eq!(user, "alice");
         assert_eq!(procs.len(), 1);
         assert_eq!(procs[0].pid, 42);
         assert_eq!(procs[0].user, "root");
         assert_eq!(procs[0].command, "java -jar demo.jar");
+        assert_eq!(procs[0].mem_mb, 200.0);
+        assert_eq!(procs[0].ports, vec![3306]);
+    }
+
+    #[test]
+    fn process_block_tolerates_ps_without_rss_and_netstat_ports() {
+        // Older samples omit the rss column; the command must still be parsed.
+        let (_, procs) = parse_process_block("__PS__\n7 root 0.1 0.2 sleep 30\n");
+        assert_eq!(procs[0].command, "sleep 30");
+        assert_eq!(procs[0].mem_mb, 0.0);
+
+        // netstat puts the PID in the trailing pid/program field.
+        let (_, procs) = parse_process_block(
+            "__PS__\n99 app 0.0 0.0 1024 mysqld\n__PORTS__\n\
+             tcp 0 0 127.0.0.1:6379 0.0.0.0:* LISTEN 99/mysqld\n",
+        );
+        assert_eq!(procs[0].ports, vec![6379]);
+    }
+
+    #[test]
+    fn port_rows_without_an_owner_are_ignored() {
+        assert!(super::parse_listen_line(
+            "tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=abc,fd=3))"
+        )
+        .is_none());
+        assert!(super::parse_listen_line(
+            "Proto Recv-Q Send-Q Local Address Foreign Address State PID/Program name"
+        )
+        .is_none());
     }
 }
 
@@ -4039,5 +6066,266 @@ mod mfa_tests {
         ] {
             assert!(looks_like_mfa(p), "missed an MFA prompt: {p:?}");
         }
+    }
+}
+
+/// Older servers (CentOS 5/6, embedded gear) still use 1024-bit RSA host
+/// keys. ssh-key 0.6 (russh 0.49) rejected RSA keys under 2048 bits, which made
+/// every key exchange with such a server fail with "wrong server signature" (#564).
+#[cfg(test)]
+mod small_rsa_host_key_tests {
+    use super::{rsa_key_bits, MIN_RSA_HOST_KEY_BITS};
+    use russh::keys::signature::Verifier;
+    use ssh_key::public::{KeyData, RsaPublicKey};
+    use ssh_key::{Algorithm, HashAlg, Mpint, PublicKey, Signature};
+
+    // openssl genrsa 1024; openssl dgst -sha256 -sign over MESSAGE.
+    const N_1024: &str = "D6711314F83B770108FAC51D3679666E0E4F6BC760F20FE202099C9A99E5AF411C3169110B48FA485ECC048AF090495D6F5EB3FE100C802FC80EC38CAD797F62E99015602853B756CF115BE38472DDFAD45194A9ACFBB9317CDFB9F7EC6C311BC658A90AF1F963EC265F3639FDBB5908D4246CF598FC9F2E84AB210960EC1A87";
+    const SIG_SHA256: &str = "4d6f854631428de6bcd5dd0da1a0dbdd2938d3650736b09a711f9412cdeef1bbbbbf75d45fe6d78ebeb7ff5c0ce456e6a69c0440d0d106f26c68140de427c6b5829db84113befba9a1354ea1945d32f3e00e84ae6759e4ec67984021e8d0a7fa9b81586819e9aafb7912b8918743cd4682fe7e798ce7038546e14a0b55374238";
+    // 768 bits: below OpenSSH's RequiredRSASize too, so still refused.
+    const N_768: &str = "CC6F78B6724E849B623E985AFA4FE734FD15FB14BD6AD8A066545D23D9849050EA335C6D6455FEDFB86F1CF77F5EFEB1E68F2BBC5F63CFC13750D85D47A45E29F437516B288D3568ABD8E0065A52F8274E2B65404577EBEC5392471450B40F29";
+    const MESSAGE: &[u8] = b"meatshell #564 exchange hash";
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    fn rsa_key(n: &str) -> PublicKey {
+        let e = Mpint::from_positive_bytes(&[0x01, 0x00, 0x01]);
+        let n = Mpint::from_positive_bytes(&unhex(n));
+        PublicKey::from(KeyData::Rsa(RsaPublicKey::new(e, n).unwrap()))
+    }
+
+    fn sha256_sig(hex: &str) -> Signature {
+        Signature::new(Algorithm::Rsa { hash: Some(HashAlg::Sha256) }, unhex(hex)).unwrap()
+    }
+
+    #[test]
+    fn a_1024_bit_rsa_host_key_signature_verifies() {
+        let key = rsa_key(N_1024);
+        // The same check russh runs on the server's KEX signature.
+        assert!(Verifier::verify(&key, MESSAGE, &sha256_sig(SIG_SHA256)).is_ok());
+        assert!(Verifier::verify(&key, b"another exchange hash", &sha256_sig(SIG_SHA256)).is_err());
+    }
+
+    #[test]
+    fn key_sizes_are_measured_in_bits() {
+        assert_eq!(rsa_key_bits(&rsa_key(N_1024)), Some(1024));
+        assert_eq!(rsa_key_bits(&rsa_key(N_768)), Some(768));
+        assert_eq!(MIN_RSA_HOST_KEY_BITS, 1024);
+    }
+
+    #[tokio::test]
+    async fn rsa_host_keys_under_1024_bits_are_refused_without_a_prompt() {
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let wait = crate::ssh::HostKeyWait::default();
+        let ok = super::verify_host_key("old.example", 22, &rsa_key(N_768), &events, &wait).await;
+        assert!(!ok);
+        match rx.try_recv() {
+            Ok(crate::ssh::SessionEvent::Status(message)) => assert!(message.contains("768"), "{message}"),
+            _ => panic!("expected a status message, not a host-key prompt"),
+        }
+    }
+}
+
+/// Saved connections must keep working across russh upgrades: every key file
+/// format users already point sessions at still loads to the same key, both
+/// from a path and pasted inline. Fixtures in `testdata/keys` (passphrase
+/// `meatshell`) were made with Python `cryptography` and `openssl rsa -aes128`.
+#[cfg(test)]
+mod saved_key_compat_tests {
+    use super::load_session_private_key;
+    use crate::config::Session;
+
+    const PASS: &str = "meatshell";
+
+    fn dir() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ssh/impls/testdata/keys")
+    }
+
+    /// `type base64` of the matching `.pub` file, without the comment.
+    fn expected(public: &str) -> String {
+        let text = std::fs::read_to_string(dir().join(format!("{public}.pub"))).unwrap();
+        text.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
+    }
+
+    fn loaded(session: &Session, pass: &str) -> String {
+        let key = load_session_private_key(session, pass)
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        key.public_key().to_openssh().unwrap()
+    }
+
+    #[test]
+    fn every_supported_key_format_loads_from_a_path_and_inline() {
+        for (file, public, pass) in [
+            ("ed25519_openssh", "ed25519", ""),
+            ("ed25519_openssh_enc", "ed25519", PASS),
+            ("ed25519_pkcs8_enc", "ed25519", PASS),
+            ("rsa_openssh", "rsa", ""),
+            ("rsa_pkcs1", "rsa", ""),
+            ("rsa_pkcs1_aes128", "rsa", PASS),
+            ("rsa_pkcs8", "rsa", ""),
+            ("ecdsa_openssh", "ecdsa", ""),
+            ("ecdsa_pkcs8", "ecdsa", ""),
+        ] {
+            let path = dir().join(file);
+            let by_path = Session {
+                private_key_path: path.to_string_lossy().into_owned(),
+                ..Session::new_empty()
+            };
+            assert_eq!(loaded(&by_path, pass), expected(public), "{file} from a path");
+            // Sessions saved with the `.pub` file selected load the private key next to it.
+            let by_pub = Session {
+                private_key_path: format!("{}.pub", path.display()),
+                ..Session::new_empty()
+            };
+            assert_eq!(loaded(&by_pub, pass), expected(public), "{file} via .pub");
+            let inline = Session {
+                private_key_inline: crate::config::Secret::new(std::fs::read_to_string(&path).unwrap()),
+                ..Session::new_empty()
+            };
+            assert_eq!(loaded(&inline, pass), expected(public), "{file} pasted");
+        }
+    }
+
+    #[test]
+    fn a_wrong_passphrase_is_an_error() {
+        let session = Session {
+            private_key_path: dir().join("ed25519_openssh_enc").to_string_lossy().into_owned(),
+            ..Session::new_empty()
+        };
+        assert!(load_session_private_key(&session, "wrong").is_err());
+    }
+}
+
+#[cfg(test)]
+mod compat_mac_tests {
+    use super::*;
+
+    fn names(list: &[russh::mac::Name]) -> Vec<String> {
+        list.iter().map(|name| name.as_ref().to_string()).collect()
+    }
+
+    #[test]
+    fn compat_macs_keep_modern_first_and_sha1_last() {
+        let macs = names(COMPAT_MAC);
+        assert_eq!(
+            macs.first().map(String::as_str),
+            Some("hmac-sha2-512-etm@openssh.com"),
+            "the strongest MAC must stay first so modern servers never downgrade"
+        );
+        assert_eq!(
+            macs.get(macs.len() - 2).map(String::as_str),
+            Some("hmac-sha1-etm@openssh.com"),
+            "etm sha1 is the safer of the two legacy fallbacks"
+        );
+        assert_eq!(
+            macs.last().map(String::as_str),
+            Some("hmac-sha1"),
+            "plain sha1 must stay last; it exists only for old network gear"
+        );
+        assert!(macs.contains(&"hmac-sha2-256".to_string()));
+        assert!(macs.contains(&"hmac-sha2-512".to_string()));
+    }
+
+    #[test]
+    fn client_config_offers_sha1_fallbacks_for_legacy_servers() {
+        let config = ssh_client_config();
+        let macs: Vec<String> = config
+            .preferred
+            .mac
+            .iter()
+            .map(|name| name.as_ref().to_string())
+            .collect();
+        // The reported failure is a server whose MAC list is only hmac-md5 /
+        // hmac-sha1: offering sha1 restores the handshake (russh has no MD5 MAC).
+        assert!(macs.contains(&"hmac-sha1".to_string()), "macs: {macs:?}");
+        assert!(
+            macs.contains(&"hmac-sha1-etm@openssh.com".to_string()),
+            "macs: {macs:?}"
+        );
+    }
+
+    /// russh's own default set deliberately excludes SHA-1, which is why a
+    /// legacy-only server failed before `COMPAT_MAC` existed.
+    #[test]
+    fn the_upstream_default_macs_have_no_sha1_fallback() {
+        let macs = names(&russh::Preferred::DEFAULT.mac);
+        assert!(
+            !macs.iter().any(|name| name.contains("sha1")),
+            "if russh ever adds SHA-1 by itself, COMPAT_MAC can be simplified: {macs:?}"
+        );
+    }
+
+    struct AcceptAnyHostKey(HostKeyWait);
+
+    impl Handler for AcceptAnyHostKey {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _: &PublicKeyOrCertificate,
+        ) -> std::result::Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    impl HandshakeHandler for AcceptAnyHostKey {
+        fn host_key_wait(&self) -> &HostKeyWait {
+            &self.0
+        }
+    }
+
+    struct NoAuthServer;
+
+    impl russh::server::Handler for NoAuthServer {
+        type Error = russh::Error;
+    }
+
+    fn ed25519_private() -> ssh_key::PrivateKey {
+        use rand::RngCore as _;
+        let mut seed = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut seed);
+        ssh_key::private::Ed25519Keypair::from_seed(&seed).into()
+    }
+
+    /// Run a full key exchange against a russh server that offers exactly
+    /// `server_macs`, using the same client config the terminal uses.
+    async fn handshake_with_server_macs(server_macs: &'static [russh::mac::Name]) -> Result<()> {
+        let server_config = Arc::new(russh::server::Config {
+            keys: vec![ed25519_private()],
+            preferred: russh::Preferred {
+                mac: std::borrow::Cow::Borrowed(server_macs),
+                ..russh::Preferred::DEFAULT
+            },
+            ..Default::default()
+        });
+        let (client_io, server_io) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            if let Ok(session) = russh::server::run_stream(server_config, server_io, NoAuthServer).await
+            {
+                let _ = session.await;
+            }
+        });
+        let handler = AcceptAnyHostKey(HostKeyWait::default());
+        connect_ssh_stream(ssh_client_config(), client_io, handler, "compat mac test")
+            .await
+            .map(|_| ())
+    }
+
+    /// The reported failure: the server advertises only SHA-1 MACs (old switch /
+    /// NAS), which used to abort with "No common MAC algorithm".
+    #[tokio::test]
+    async fn completes_the_handshake_with_a_server_that_only_offers_hmac_sha1() {
+        handshake_with_server_macs(&[russh::mac::HMAC_SHA1])
+            .await
+            .expect("a server offering only hmac-sha1 must still be reachable");
+    }
+
+    #[tokio::test]
+    async fn completes_the_handshake_with_a_server_that_only_offers_hmac_sha1_etm() {
+        handshake_with_server_macs(&[russh::mac::HMAC_SHA1_ETM])
+            .await
+            .expect("a server offering only hmac-sha1-etm must still be reachable");
     }
 }

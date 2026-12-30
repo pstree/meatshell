@@ -3,14 +3,80 @@
 use crate::terminal::ScreenDims as _;
 use super::*;
 
+/// A command whose `#{name}` placeholders still need values (#251).
+struct PendingCommand {
+    tab_id: String,
+    command: String,
+    to_all: bool,
+    send_enter: bool,
+    names: Vec<String>,
+}
+
+/// Encode and send one command-bar line to its target session(s), then record
+/// it in the command history.
+fn send_command_bar(
+    handles: &Rc<RefCell<HashMap<String, SessionHandle>>>,
+    bufs: &TermBuffers,
+    store: &Rc<RefCell<ConfigStore>>,
+    weak: &slint::Weak<AppWindow>,
+    tab_id: &str,
+    cmd: &str,
+    to_all: bool,
+    send_enter: bool,
+) {
+    let (history_line, plain_bytes) = encode_command_bar_input(cmd);
+    // qian 分支特性（#send-enter）：允许把命令填入输入框而不回车。
+    let strip_enter = |mut bytes: Vec<u8>| {
+        if !send_enter {
+            bytes.pop();
+        }
+        bytes
+    };
+    let plain_bytes = strip_enter(plain_bytes);
+    let paste_bytes = strip_enter(encode_command_bar_input_for(cmd, true).1);
+    {
+        let h = handles.borrow();
+        // Each session decides how it wants the command: one that enabled
+        // bracketed paste gets the whole command as a single paste payload, so
+        // a heredoc or multi-line command cannot run halfway through.
+        // Send-to-all therefore encodes per target instead of reusing one byte
+        // string.
+        let send = |id: &str, handle: &SessionHandle| {
+            if terminal_uses_bracketed_paste(bufs, id) {
+                handle.send_raw(paste_bytes.clone());
+            } else {
+                handle.send_raw(plain_bytes.clone());
+            }
+        };
+        if to_all {
+            for (id, handle) in h.iter() {
+                send(id, handle);
+            }
+        } else if let Some(handle) = h.get(tab_id) {
+            send(tab_id, handle);
+        }
+    }
+    if let Some(line) = history_line {
+        let mut s = store.borrow_mut();
+        s.push_command_history(line);
+        let _ = s.save();
+        if let Some(w) = weak.upgrade() {
+            w.set_command_history(history_model(&s));
+        }
+    }
+}
+
 pub(super) fn wire_key_input(
     window: &AppWindow,
     handles: Rc<RefCell<HashMap<String, SessionHandle>>>,
     bufs: TermBuffers,
     last_term_size: Arc<Mutex<(u32, u32)>>,
     store: Rc<RefCell<ConfigStore>>,
-    ctx: ConnectCtx,
+    ctx: Rc<ConnectCtx>,
 ) {
+    // For pasting images / copied files (#605); taken before `ctx` moves.
+    let paste_sftp_handles = ctx.sftp_handles.clone();
+    let paste_tab_statuses = ctx.tab_statuses.clone();
     wire_tunnel_callbacks(
         window,
         handles.clone(),
@@ -21,38 +87,98 @@ pub(super) fn wire_key_input(
     // --- Command bar (#55): run command + quick-command management ---------
     {
         let handles_rc = handles.clone();
+        let bufs_rc = bufs.clone();
         let store_rc = store.clone();
         let weak = window.as_weak();
-        window.on_run_command(
-            move |tab_id: SharedString,
-                  cmd: SharedString,
-                  to_all: bool,
-                  send_enter: bool| {
-                let (history_line, mut bytes) = encode_command_bar_input(&cmd);
-                // qian 分支特性（#send-enter）：允许把命令填入输入框而不回车。
-                if !send_enter {
-                    bytes.pop();
-                }
-                {
-                    let h = handles_rc.borrow();
-                    if to_all {
-                        for handle in h.values() {
-                            handle.send_raw(bytes.clone());
+        // A command carrying `#{name}` placeholders (#251) waits here while the
+        // parameter dialog collects the values.
+        let pending: Rc<RefCell<Option<PendingCommand>>> = Rc::new(RefCell::new(None));
+        {
+            let pending = pending.clone();
+            let handles_rc = handles_rc.clone();
+            let bufs_rc = bufs_rc.clone();
+            let store_rc = store_rc.clone();
+            let weak = weak.clone();
+            window.on_run_command(
+                move |tab_id: SharedString,
+                      cmd: SharedString,
+                      to_all: bool,
+                      send_enter: bool| {
+                    let names = placeholders(&cmd);
+                    if !names.is_empty() {
+                        if let Some(w) = weak.upgrade() {
+                            let label_row: Vec<SharedString> =
+                                names.iter().map(|name| name.as_str().into()).collect();
+                            let value_row: Vec<SharedString> =
+                                names.iter().map(|_| "".into()).collect();
+                            w.set_param_names(ModelRc::from(Rc::new(VecModel::from(label_row))));
+                            w.set_param_values(ModelRc::from(Rc::new(VecModel::from(value_row))));
+                            w.set_param_prompt_open(true);
                         }
-                    } else if let Some(handle) = h.get(tab_id.as_str()) {
-                        handle.send_raw(bytes);
+                        *pending.borrow_mut() = Some(PendingCommand {
+                            tab_id: tab_id.to_string(),
+                            command: cmd.to_string(),
+                            to_all,
+                            send_enter,
+                            names,
+                        });
+                        return;
                     }
+                    send_command_bar(
+                        &handles_rc,
+                        &bufs_rc,
+                        &store_rc,
+                        &weak,
+                        tab_id.as_str(),
+                        &cmd,
+                        to_all,
+                        send_enter,
+                    );
+                },
+            );
+        }
+        {
+            let pending = pending.clone();
+            let handles_rc = handles_rc.clone();
+            let bufs_rc = bufs_rc.clone();
+            let store_rc = store_rc.clone();
+            let weak = weak.clone();
+            window.on_submit_command_params(move |values: ModelRc<SharedString>| {
+                let Some(request) = pending.borrow_mut().take() else {
+                    return;
+                };
+                if let Some(w) = weak.upgrade() {
+                    w.set_param_prompt_open(false);
                 }
-                if let Some(line) = history_line {
-                    let mut s = store_rc.borrow_mut();
-                    s.push_command_history(line);
-                    let _ = s.save();
-                    if let Some(w) = weak.upgrade() {
-                        w.set_command_history(history_model(&s));
-                    }
+                let pairs: Vec<(String, String)> = request
+                    .names
+                    .iter()
+                    .cloned()
+                    .zip(values.iter().map(|value| value.to_string()))
+                    .collect();
+                let command = fill_placeholders(&request.command, &pairs);
+                send_command_bar(
+                    &handles_rc,
+                    &bufs_rc,
+                    &store_rc,
+                    &weak,
+                    &request.tab_id,
+                    &command,
+                    request.to_all,
+                    request.send_enter,
+                );
+            });
+        }
+        {
+            let pending = pending.clone();
+            let weak = weak.clone();
+            window.on_cancel_command_params(move || {
+                pending.borrow_mut().take();
+                if let Some(w) = weak.upgrade() {
+                    w.set_param_prompt_open(false);
                 }
-            },
-        );
+            });
+        }
     }
     // Copy a history command to the clipboard (#96).
     {
@@ -82,15 +208,33 @@ pub(super) fn wire_key_input(
     }
     // History search (#101): filter the dropdown by a case-insensitive substring.
     // The current query is shared so a delete from a filtered view re-filters.
+    // `include_commands` is true only while the user types in the command bar,
+    // where `$PATH` commands join the list like WindTerm's OneKey (#583).
     let hist_query: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+    // Whether the last search merged `$PATH` commands, so deleting a row from
+    // the popup re-renders the same list instead of dropping to history only.
+    let hist_with_commands: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    // Indexing `$PATH` means one `read_dir` pass over every entry in it. Do it
+    // off the UI thread so the first keystroke in the command bar is not the
+    // one that pays for it (#583).
+    //
+    // This is the *only* place allowed to take the blocking scan: every UI path
+    // (the terminal's completion popup and the command-bar dropdown) reads the
+    // index through `command_names_if_ready` and waits for this thread. A
+    // blocking `read_dir` on the Slint thread used to freeze the whole terminal
+    // for as long as a slow `$PATH` entry took, right after a session connected
+    // — reported as the serial line no longer answering Enter (#619).
+    std::thread::spawn(command_names);
     {
         let store_rc = store.clone();
         let weak = window.as_weak();
         let hist_query = hist_query.clone();
-        window.on_search_history(move |query: SharedString| {
+        let hist_with_commands = hist_with_commands.clone();
+        window.on_search_history(move |query: SharedString, include_commands: bool| {
             *hist_query.borrow_mut() = query.to_string();
+            hist_with_commands.set(include_commands);
             if let Some(w) = weak.upgrade() {
-                set_history_view(&w, &store_rc.borrow(), &query);
+                set_history_view(&w, &store_rc.borrow(), &query, include_commands);
             }
         });
     }
@@ -100,6 +244,7 @@ pub(super) fn wire_key_input(
         let store_rc = store.clone();
         let weak = window.as_weak();
         let hist_query = hist_query.clone();
+        let hist_with_commands = hist_with_commands.clone();
         window.on_delete_history_cmd(move |cmd: SharedString| {
             {
                 let mut s = store_rc.borrow_mut();
@@ -111,7 +256,12 @@ pub(super) fn wire_key_input(
             if let Some(w) = weak.upgrade() {
                 let s = store_rc.borrow();
                 w.set_command_history(history_model(&s));
-                set_history_view(&w, &s, &hist_query.borrow());
+                set_history_view(
+                    &w,
+                    &s,
+                    &hist_query.borrow(),
+                    hist_with_commands.get(),
+                );
             }
         });
     }
@@ -387,7 +537,7 @@ pub(super) fn wire_key_input(
     // readline handles echo, history (↑↓), Tab completion, Ctrl+C, etc.
     {
         // Capture Slint's raw modifier mapping before app-shortcut routing.
-        // WARN is deliberate: packaged builds persist WARN+ to error.log.
+        // Only while `MEATSHELL_KEY_DIAG` asks for it — see `key_diag_enabled`.
         window.on_diagnose_key_event(
             move |tab_id: SharedString,
                   key: SharedString,
@@ -396,6 +546,7 @@ pub(super) fn wire_key_input(
                   alt: bool,
                   shift: bool| {
                 if cfg!(target_os = "macos")
+                    && key_diag_enabled()
                     && (raw_control
                         || raw_meta
                         || key.chars().any(|c| (0x10..=0x18).contains(&(c as u32))))
@@ -423,21 +574,27 @@ pub(super) fn wire_key_input(
             // ── Enter on a disconnected tab → reconnect in place (#79) ──────
             // FinalShell-style: the tab shows "连接已断开,按 Enter 重新连接";
             // pressing Enter re-spawns the shell + SFTP workers in the SAME tab
-            // with a fresh screen instead of forcing the user to open a new one.
+            // instead of forcing the user to open a new one. Serial keeps its screen.
             if key.as_str() == "\n" && !ctrl && !alt {
+                if reconnect_serial_tab(tab_id.as_str(), &ctx) {
+                    return;
+                }
                 let dead_session = {
                     let statuses = ctx.tab_statuses.lock().unwrap();
                     statuses
                         .get(tab_id.as_str())
-                        .filter(|st| st.state == 2)
+                        .filter(|st| st.state == 2 && st.serial_session.is_none())
                         .map(|st| st.session_id.clone())
                 };
                 if let Some(session_id) = dead_session {
                     let Some(session) = store.borrow().get(&session_id).cloned() else {
                         return;
                     };
-                    // Drop the dead shell/SFTP handles for this tab.
-                    ctx.handles.borrow_mut().remove(tab_id.as_str());
+                    // Tell the previous shell/SFTP workers to stop rather than
+                    // just dropping their senders, which can have other owners.
+                    if let Some(handle) = ctx.handles.borrow_mut().remove(tab_id.as_str()) {
+                        handle.close();
+                    }
                     if let Some(h) =
                         ctx.sftp_handles.lock().unwrap().remove(tab_id.as_str())
                     {
@@ -451,7 +608,7 @@ pub(super) fn wire_key_input(
                             let is_alt = b.parser.screen().alternate_screen();
 
                             if is_alt {
-                                b.ingest("\x1b[?1049l".to_string().as_bytes());
+                                b.ingest_local(b"\x1b[?1049l");
                             }
 
                             let (rows, cols) = b.parser.screen().dims();
@@ -477,6 +634,8 @@ pub(super) fn wire_key_input(
                             b.csi_pending = Vec::new();
                             b.charset = crate::terminal::CharsetTracker::default();
                             b.mouse_tracked = false;
+                            b.focus_reporting = false;
+                            b.modify_other_keys = 0;
 
                             b.parser = crate::terminal::vt_parser(rows, cols, 5000);
 
@@ -505,19 +664,26 @@ pub(super) fn wire_key_input(
             // Check whether the remote PTY switched to application cursor mode
             // (DECCKM, set by nano/vim via \x1b[?1h). In that mode the terminal
             // must send \x1bOA/B/C/D instead of \x1b[A/B/C/D.
-            let app_cursor = if let Some(h) = term_buf(&bufs, tab_id.as_str()) {
-                let mut b = h.lock().unwrap();
-                // Typing snaps the view back to the live bottom so the
-                // user always sees what they're entering.
-                let cursor_row = b.parser.screen().cursor_position().0 as usize + b.view_offset;
-                let rows = b.parser.screen().dims().0 as usize;
-                if cursor_row >= rows {
-                    b.view_offset = 0;
-                }
-                b.parser.screen().application_cursor()
-            } else {
-                false
-            };
+            let (app_cursor, alt_screen, extended_keys, key_caps) =
+                if let Some(h) = term_buf(&bufs, tab_id.as_str()) {
+                    let mut b = h.lock().unwrap();
+                    // Typing snaps the view back to the live bottom so the
+                    // user always sees what they're entering.
+                    let cursor_row = b.parser.screen().cursor_position().0 as usize + b.view_offset;
+                    let rows = b.parser.screen().dims().0 as usize;
+                    if cursor_row >= rows {
+                        b.view_offset = 0;
+                    }
+                    let screen = b.parser.screen();
+                    (
+                        screen.application_cursor(),
+                        screen.alternate_screen(),
+                        b.modify_other_keys > 0,
+                        b.key_caps.clone(),
+                    )
+                } else {
+                    (false, false, false, crate::terminal::xterm_key_caps())
+                };
             // Never log the raw key string — it can be a password character
             // (#15). redact_key keeps control codes but masks printable text.
             tracing::debug!(
@@ -714,7 +880,7 @@ pub(super) fn wire_key_input(
                     "send_key: dropped Slint bare Ctrl modifier marker {}",
                     redact_key(key.as_str())
                 );
-                if cfg!(target_os = "macos") {
+                if cfg!(target_os = "macos") && key_diag_enabled() {
                     tracing::warn!(
                         "[KEY_DIAG_312] stage=filter tab={} key={} ctrl={} alt={} shift={} action=drop_bare_marker",
                         tab_id, redact_key(key.as_str()), ctrl, alt, shift
@@ -726,9 +892,21 @@ pub(super) fn wire_key_input(
             let bytes = if back_tab {
                 BACK_TAB_BYTES.to_vec()
             } else {
-                key_to_pty_bytes(key.as_str(), ctrl, alt, shift, app_cursor)
+                key_to_pty_bytes_with_modes(
+                    key.as_str(),
+                    ctrl,
+                    alt,
+                    shift,
+                    &KeyModes {
+                        app_cursor,
+                        alt_screen,
+                        extended_keys,
+                        caps: &key_caps,
+                    },
+                )
             };
             if cfg!(target_os = "macos")
+                && key_diag_enabled()
                 && (ctrl || key.chars().any(|c| (0x10..=0x18).contains(&(c as u32))))
             {
                 tracing::warn!(
@@ -759,6 +937,7 @@ pub(super) fn wire_key_input(
                             buffer.lock().unwrap().interactive_echo_until =
                                 std::time::Instant::now() + INTERACTIVE_ECHO_WINDOW;
                         }
+                        prompt_hint::note_key(target_id, key.as_str(), ctrl, alt);
                         handle.send_raw(bytes.clone());
                     }
                 } else if let Some(handle) = h.get(tab_id.as_str()) {
@@ -766,6 +945,7 @@ pub(super) fn wire_key_input(
                         buffer.lock().unwrap().interactive_echo_until =
                             std::time::Instant::now() + INTERACTIVE_ECHO_WINDOW;
                     }
+                    prompt_hint::note_key(tab_id.as_str(), key.as_str(), ctrl, alt);
                     handle.send_raw(bytes);
                 }
             }
@@ -903,6 +1083,8 @@ pub(super) fn wire_key_input(
         let bufs = bufs.clone();
         let weak = window.as_weak();
         let pending_paste = pending_paste.clone();
+        let sftp_handles = paste_sftp_handles.clone();
+        let tab_statuses = paste_tab_statuses.clone();
         window.on_paste_from_clipboard(move |tab_id: SharedString| {
             // Clone the (Send) command sender for this tab so the clipboard read
             // can run off the UI thread.  Reading arboard on the event-loop
@@ -918,11 +1100,44 @@ pub(super) fn wire_key_input(
                 .upgrade()
                 .map(|w| w.get_paste_confirm_enabled())
                 .unwrap_or(true);
+            // Where an image or copied file would have to go if the clipboard
+            // holds no text (#605): the tab's SFTP connection, or this
+            // machine for a local shell. Serial / Telnet tabs have neither.
+            let paste_target = sftp_handles
+                .lock()
+                .ok()
+                .and_then(|h| h.get(tab_id.as_str()).map(|s| s.commands.clone()))
+                .map(clipboard_paste::PasteTarget::Remote)
+                .or_else(|| {
+                    tab_statuses
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.get(tab_id.as_str()).map(|status| status.is_local))
+                        .filter(|is_local| *is_local)
+                        .map(|_| clipboard_paste::PasteTarget::Local)
+                });
             let weak = weak.clone();
             let pending_paste = pending_paste.clone();
             let tab_id = tab_id.to_string();
             std::thread::spawn(move || {
-                match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
+                let mut clipboard = match arboard::Clipboard::new() {
+                    Ok(clipboard) => clipboard,
+                    Err(e) => {
+                        tracing::warn!("paste_from_clipboard: clipboard error: {}", e);
+                        return;
+                    }
+                };
+                let text = clipboard.get_text().ok().filter(|text| !text.is_empty());
+                if text.is_none() {
+                    if let Some(target) = paste_target {
+                        if let Some(payload) = clipboard_paste::read_clipboard_payload(&mut clipboard) {
+                            drop(clipboard);
+                            paste_clipboard_payload(&weak, &tab_id, &sender, bracketed, target, payload);
+                            return;
+                        }
+                    }
+                }
+                match text.ok_or(arboard::Error::ContentNotAvailable) {
                     Ok(text) => {
                         let force_review = text.len() > 100 * 1024;
                         if text.contains(['\r', '\n']) && (confirm_multiline || force_review) {
@@ -982,6 +1197,65 @@ pub(super) fn wire_key_input(
         let pending_paste = pending_paste.clone();
         window.on_paste_confirm_cancelled(move || {
             clear_pending_paste(&pending_paste);
+        });
+    }
+
+    // Completion popup on the shell prompt line (#583 follow-up).
+    //
+    // Accepting a row types only the missing suffix into the PTY, so the shell
+    // sees the same bytes its own Tab completion would have produced; the
+    // popup then closes and the normal echo repaint takes over.
+    {
+        let bufs_hint = bufs.clone();
+        let handles_hint = handles.clone();
+        let weak = window.as_weak();
+        window.on_accept_hint(move |tab_id: SharedString, index: i32| {
+            let tid = tab_id.to_string();
+            let accepted = with_term_buf(&bufs_hint, &tid, |buf| {
+                let hint = prompt_hint::hint_for(buf.parser.screen())?;
+                let suffix = hint.suffix(index.max(0) as usize)?;
+                Some((hint.typed, suffix))
+            })
+            .flatten();
+            // Hold the popup shut for the word that was just completed: on a
+            // slow link the echo can arrive a frame or two later, and without
+            // this the cached hint would pop the list back open in between.
+            if let Some((typed, _)) = accepted.as_ref() {
+                prompt_hint::dismiss(&tid, typed);
+            }
+            let suffix = accepted.map(|(_, suffix)| suffix);
+            if let Some(win) = weak.upgrade() {
+                clear_hint(&win, &tid);
+            }
+            let (Some(suffix), Some(sender)) = (
+                suffix,
+                handles_hint
+                    .borrow()
+                    .get(tid.as_str())
+                    .map(|h| h.commands.clone()),
+            ) else {
+                return;
+            };
+            let _ = sender.send(SessionCommand::RawInput(suffix.into_bytes()));
+        });
+    }
+    // Esc hides the popup for the word currently on screen; typing anything new
+    // brings it back (see prompt_hint::dismissed).
+    {
+        let bufs_dismiss = bufs.clone();
+        let weak = window.as_weak();
+        window.on_dismiss_hint(move |tab_id: SharedString| {
+            let tid = tab_id.to_string();
+            let typed = with_term_buf(&bufs_dismiss, &tid, |buf| {
+                prompt_hint::hint_for(buf.parser.screen()).map(|hint| hint.typed)
+            })
+            .flatten();
+            if let Some(typed) = typed {
+                prompt_hint::dismiss(&tid, &typed);
+            }
+            if let Some(win) = weak.upgrade() {
+                clear_hint(&win, &tid);
+            }
         });
     }
 
@@ -1201,6 +1475,31 @@ pub(super) fn wire_key_input(
             });
             if let (Some(bytes), Some(h)) = (bytes, handles_wheel.borrow().get(&tid)) {
                 h.send_raw(bytes);
+            }
+        });
+    }
+
+    // Focus reporting (DECSET ?1004): programs such as vim, tmux and neovim
+    // ask to receive `CSI I` / `CSI O` when the terminal gains or loses focus.
+    // Only sent while the running program enabled the mode; a plain shell
+    // would get stray bytes.
+    {
+        let bufs_focus = bufs.clone();
+        let handles_focus = handles.clone();
+        window.on_terminal_focus(move |tab_id: SharedString, focused: bool| {
+            let tid = tab_id.to_string();
+            let wanted = term_buf(&bufs_focus, &tid)
+                .map(|h| h.lock().unwrap().focus_reporting)
+                .unwrap_or(false);
+            if !wanted {
+                return;
+            }
+            if let Some(h) = handles_focus.borrow().get(&tid) {
+                h.send_raw(if focused {
+                    b"\x1b[I".to_vec()
+                } else {
+                    b"\x1b[O".to_vec()
+                });
             }
         });
     }
@@ -1438,19 +1737,17 @@ pub(super) fn wire_key_input(
                     let buf = h.lock().unwrap();
                     let screen = buf.parser.screen();
                     let (rows, cols) = screen.dims();
-                    if buf.mouse_tracked {
-                        let encoding = screen.mouse_protocol_encoding();
-                        let (btn, release) = match kind {
-                            1 => (button as u8, true),  // release
-                            2 => (35, false),           // drag motion with button held
-                            _ => (button as u8, false), // press
-                        };
-                        Some(encode_mouse_event(
-                            btn, release, col, row, cols, rows, encoding,
-                        ))
-                    } else {
-                        None
+                    if !buf.mouse_tracked {
+                        return None;
                     }
+                    // A left drag is 32, not 35 (motion without a button),
+                    // and motion only goes out in ?1002 / ?1003 (#615).
+                    let (btn, release) =
+                        mouse_report_code(kind, button, screen.mouse_protocol_mode())?;
+                    let encoding = screen.mouse_protocol_encoding();
+                    Some(encode_mouse_event(
+                        btn, release, col, row, cols, rows, encoding,
+                    ))
                 }) else {
                     return false;
                 };
@@ -1465,6 +1762,49 @@ pub(super) fn wire_key_input(
                 }
             },
         );
+    }
+}
+
+/// Turn an image or copied files on the clipboard into file paths the tab's
+/// program can open, and paste those (#605). Runs on the paste thread; the
+/// SFTP status line says what is happening, since an upload takes a moment
+/// and a notice inside the terminal would corrupt an agent's screen.
+fn paste_clipboard_payload(
+    weak: &slint::Weak<AppWindow>,
+    tab_id: &str,
+    sender: &tokio::sync::mpsc::UnboundedSender<SessionCommand>,
+    bracketed: bool,
+    target: clipboard_paste::PasteTarget,
+    payload: clipboard_paste::ClipboardPayload,
+) {
+    let remote = matches!(target, clipboard_paste::PasteTarget::Remote(_));
+    let status = |message: String| {
+        if !remote {
+            return;
+        }
+        let weak = weak.clone();
+        let tab_id = tab_id.to_string();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = weak.upgrade() {
+                set_sftp_status(&w, &tab_id, &message);
+            }
+        });
+    };
+    status(if payload.is_image() {
+        t("正在上传粘贴的图片…", "Uploading pasted image…").to_string()
+    } else {
+        t("正在上传粘贴的文件…", "Uploading pasted files…").to_string()
+    });
+    match clipboard_paste::store_payload(&target, payload) {
+        Ok(paths) => {
+            let text = clipboard_paste::paths_to_paste(&paths, !remote);
+            let _ = sender.send(SessionCommand::RawInput(encode_pasted_text(&text, bracketed)));
+            status(format!("{}: {}", t("已粘贴", "Pasted"), paths.join(" ")));
+        }
+        Err(err) => {
+            tracing::warn!("paste_from_clipboard: {err:#}");
+            status(format!("{}: {err:#}", t("粘贴失败", "Paste failed")));
+        }
     }
 }
 
@@ -1499,6 +1839,30 @@ pub(super) fn redact_key(key: &str) -> String {
         parts.push(format!("<{printable} printable redacted>"));
     }
     parts.join(",")
+}
+
+/// Whether the `[KEY_DIAG_312]` lines should be written.
+///
+/// They were added to chase #312 on the reporter's machine: they print what
+/// Slint delivered to the raw key event, which cannot be seen from outside the
+/// process. Kept, but no longer on by default — on macOS a physical Control
+/// press *is* a C0 keycode (U+0010..=U+0018), so an ordinary Ctrl+C printed
+/// three WARN lines, and packaged builds persist WARN+ to `error.log`. A user
+/// who reports the marker misbehaving again runs
+/// `MEATSHELL_KEY_DIAG=1 meatshell` and gets exactly the same evidence.
+pub(super) fn key_diag_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| key_diag_requested(std::env::var_os("MEATSHELL_KEY_DIAG").as_deref()))
+}
+
+/// `MEATSHELL_KEY_DIAG` is off unless it names a value that is not empty,
+/// `0` or `false` — `MEATSHELL_KEY_DIAG=1` and `MEATSHELL_KEY_DIAG=true` both
+/// switch it on, and an unset variable never looks enabled.
+pub(super) fn key_diag_requested(var: Option<&std::ffi::OsStr>) -> bool {
+    match var.and_then(|v| v.to_str()) {
+        Some(v) => !matches!(v, "" | "0" | "false"),
+        None => false,
+    }
 }
 
 /// macOS/IME combinations may report bare physical Control as a C0 character:
