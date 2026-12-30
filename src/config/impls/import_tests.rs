@@ -196,7 +196,8 @@ fn dry_run_is_repeatable_and_never_changes_cache_disk_or_snapshot() {
             store.import_json_preview(&raw, true).unwrap(),
             ImportSummary {
                 added: 1,
-                skipped: 1
+                skipped: 1,
+                forwards: 0
             }
         );
         assert_eq!(snapshot(&store), before);
@@ -537,5 +538,277 @@ fn same_endpoint_profiles_preserve_names_auth_credentials_proxy_and_routes() {
             .collect::<Vec<_>>(),
         ids
     );
+    remove_fixture(&store);
+}
+
+#[test]
+fn uniterm_plaintext_import_maps_types_groups_jumps_and_tunnels() {
+    let mut store = temp_store();
+    let raw = serde_json::json!({
+        "format": "uniterm",
+        "version": 1,
+        "encrypted": false,
+        "groups": [
+            {"id": "g1", "name": "Prod"},
+            {"id": "g2", "name": "DB", "parentId": "g1"}
+        ],
+        "connections": [
+            {
+                "id": "jump1", "name": "Bastion", "type": "ssh",
+                "host": "bastion.example.invalid", "port": 2222, "user": "ops",
+                "authType": "key", "password": "synthetic-passphrase",
+                "keyPath": "/synthetic/id_ed25519", "groupId": "g1"
+            },
+            {
+                "id": "app1", "name": "App", "type": "ssh",
+                "host": "app.example.invalid", "port": 0, "user": "deploy",
+                "authType": "password", "password": "synthetic-app-password",
+                "groupId": "g2", "tunnelSSHConnId": "jump1",
+                "x11Forwarding": true
+            },
+            {
+                "id": "tel1", "name": "Console", "type": "telnet",
+                "host": "tel.example.invalid", "port": 0, "user": "admin"
+            },
+            {
+                "id": "rdp1", "name": "Desktop", "type": "rdp",
+                "host": "rdp.example.invalid", "port": 3390, "user": "alice",
+                "password": "synthetic-rdp-password", "rdpDomain": "CORP",
+                "rdpFixedWidth": -1, "rdpAdminSession": true
+            },
+            {
+                "id": "ser1", "name": "Console cable", "type": "serial",
+                "serialPort": "/dev/ttyS0", "serialBaudRate": 9600,
+                "serialDataBits": 7, "serialStopBits": 2, "serialParity": "even"
+            },
+            {
+                "id": "wsl1", "name": "Ubuntu", "type": "wsl",
+                "shellPath": "wsl://Ubuntu-24.04", "cwd": "/synthetic"
+            },
+            {
+                "id": "local1", "name": "Shell", "type": "local",
+                "shellPath": "/synthetic/bin/zsh", "cwd": "/synthetic/work"
+            },
+            {
+                "id": "web1", "name": "Unsupported", "type": "web",
+                "host": "https://example.invalid"
+            }
+        ],
+        "tunnels": [
+            {
+                "id": "t1", "name": "DB tunnel", "mode": "local",
+                "sshConnId": "app1", "listenHost": "", "listenPort": 15432,
+                "targetHost": "db.example.invalid", "targetPort": 5432,
+                "autoStart": true
+            },
+            {
+                "id": "t2", "name": "Remote", "mode": "remote",
+                "sshConnId": "app1", "listenHost": "127.0.0.1", "listenPort": 9000,
+                "targetHost": "127.0.0.1", "targetPort": 8000
+            },
+            {
+                "id": "t3", "name": "SOCKS", "mode": "dynamic",
+                "sshConnId": "app1", "listenHost": "127.0.0.1", "listenPort": 1080
+            },
+            {
+                "id": "t1-dup", "name": "Duplicate", "mode": "local",
+                "sshConnId": "app1", "listenHost": "", "listenPort": 15432,
+                "targetHost": "db.example.invalid", "targetPort": 5432
+            },
+            {
+                "id": "t4", "name": "Bad mode", "mode": "socks",
+                "sshConnId": "app1", "listenPort": 1081
+            },
+            {
+                "id": "t5", "name": "Dangling", "mode": "local",
+                "sshConnId": "missing", "listenPort": 1234,
+                "targetHost": "x.example.invalid", "targetPort": 1
+            }
+        ]
+    })
+    .to_string();
+
+    let summary = store.import_json_preview(&raw, false).unwrap();
+    assert_eq!(summary.added, 7);
+    assert_eq!(summary.skipped, 0);
+    assert_eq!(summary.forwards, 3);
+    assert_eq!(store.cache.sessions.len(), 7);
+
+    let by_name = |name: &str| {
+        store
+            .cache
+            .sessions
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap()
+    };
+    let jump = by_name("Bastion");
+    let app = by_name("App");
+    assert_eq!(jump.kind, SessionKind::Ssh);
+    assert_eq!(jump.port, 2222);
+    assert_eq!(jump.group, "Prod");
+    assert_eq!(jump.auth, super::super::AuthMethod::Key);
+    assert_eq!(jump.password.as_str(), "synthetic-passphrase");
+    assert_eq!(jump.private_key_path, "/synthetic/id_ed25519");
+    assert_eq!(app.group, "Prod/DB");
+    assert_eq!(app.port, 22);
+    assert_eq!(app.jump_session_id, jump.id);
+    assert_eq!(app.password.as_str(), "synthetic-app-password");
+    assert!(app.x11_forwarding_enabled);
+
+    assert_eq!(app.forwards.len(), 3);
+    let local = app.forwards.iter().find(|f| f.kind == "local").unwrap();
+    assert_eq!(local.bind_addr, "127.0.0.1");
+    assert_eq!(local.bind_port, 15432);
+    assert_eq!(local.host, "db.example.invalid");
+    assert_eq!(local.host_port, 5432);
+    assert!(local.auto_start);
+    let remote = app.forwards.iter().find(|f| f.kind == "remote").unwrap();
+    assert!(!remote.auto_start);
+    assert_eq!(remote.bind_port, 9000);
+    let dynamic = app.forwards.iter().find(|f| f.kind == "dynamic").unwrap();
+    assert_eq!(dynamic.bind_port, 1080);
+    assert!(dynamic.host.is_empty());
+    assert_eq!(dynamic.host_port, 0);
+
+    let tel = by_name("Console");
+    assert_eq!(tel.kind, SessionKind::Telnet);
+    assert_eq!(tel.port, 23);
+    let rdp = by_name("Desktop");
+    assert_eq!(rdp.kind, SessionKind::Rdp);
+    assert_eq!(rdp.port, 3390);
+    assert_eq!(rdp.rdp_domain, "CORP");
+    assert!(rdp.rdp_fullscreen);
+    assert!(rdp.rdp_admin);
+    let serial = by_name("Console cable");
+    assert_eq!(serial.kind, SessionKind::Serial);
+    assert_eq!(serial.serial_port, "/dev/ttyS0");
+    assert_eq!(serial.baud_rate, 9600);
+    assert_eq!(serial.data_bits, 7);
+    assert_eq!(serial.stop_bits, 2);
+    assert_eq!(serial.parity, "even");
+    let wsl = by_name("Ubuntu");
+    assert_eq!(wsl.kind, SessionKind::Local);
+    assert_eq!(wsl.host, "wsl");
+    assert_eq!(wsl.local_distribution, "Ubuntu-24.04");
+    assert_eq!(wsl.local_working_dir, "/synthetic");
+    assert!(wsl.local_program.is_empty());
+    let local_shell = by_name("Shell");
+    assert_eq!(local_shell.kind, SessionKind::Local);
+    assert_eq!(local_shell.local_program, "/synthetic/bin/zsh");
+    assert_eq!(local_shell.local_working_dir, "/synthetic/work");
+
+    // Re-importing the same export changes nothing.
+    let again = store.import_json_preview(&raw, false).unwrap();
+    assert_eq!(again.added, 0);
+    assert_eq!(again.skipped, 7);
+    remove_fixture(&store);
+}
+
+#[test]
+fn uniterm_encrypted_export_requires_the_right_password() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+
+    let mut store = temp_store();
+    let password = "synthetic-export-password";
+    let salt = [3u8; 16];
+    let iterations = 64u32;
+    let raw = serde_json::json!({
+        "format": "uniterm",
+        "version": 1,
+        "encrypted": true,
+        "kdf": {
+            "algo": "pbkdf2-sha256",
+            "iterations": iterations,
+            "salt": STANDARD.encode(salt)
+        },
+        "connections": [{
+            "id": "ssh1", "name": "Encrypted", "type": "ssh",
+            "host": "enc.example.invalid", "port": 22, "user": "root",
+            "authType": "key",
+            "password": super::super::uniterm::encrypt_for_test(
+                "synthetic-inline-passphrase", password, &salt, iterations
+            ),
+            "keyContent": super::super::uniterm::encrypt_for_test(
+                "-----BEGIN SYNTHETIC KEY-----", password, &salt, iterations
+            ),
+            "totpSecret": super::super::uniterm::encrypt_for_test(
+                "SYNTHETIC-TOTP", password, &salt, iterations
+            )
+        }]
+    })
+    .to_string();
+
+    assert!(super::super::uniterm::needs_password(&raw).unwrap());
+    assert!(store.import_json_preview(&raw, false).is_err());
+    assert!(store
+        .import_json_preview_with_password(&raw, false, Some("wrong"))
+        .is_err());
+    assert!(store.cache.sessions.is_empty());
+
+    let summary = store
+        .import_json_preview_with_password(&raw, false, Some(password))
+        .unwrap();
+    assert_eq!(summary.added, 1);
+    assert_eq!(summary.forwards, 0);
+    let imported = &store.cache.sessions[0];
+    assert_eq!(imported.password.as_str(), "synthetic-inline-passphrase");
+    assert_eq!(
+        imported.private_key_inline.as_str(),
+        "-----BEGIN SYNTHETIC KEY-----"
+    );
+    remove_fixture(&store);
+}
+
+#[test]
+fn uniterm_import_reads_sibling_tunnels_json_when_export_has_none() {
+    let mut store = temp_store();
+    let dir = std::env::temp_dir().join(format!("meatshell-uniterm-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let utm_path = dir.join("uniterm-connections.utm");
+    fs::write(
+        &utm_path,
+        serde_json::json!({
+            "format": "uniterm",
+            "version": 1,
+            "encrypted": false,
+            "connections": [{
+                "id": "conn-a", "name": "Target", "type": "ssh",
+                "host": "target.example.invalid", "port": 22, "user": "root"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("tunnels.json"),
+        serde_json::json!({
+            "version": 1,
+            "groups": [],
+            "tunnels": [{
+                "id": "tunnel-a", "name": "Web", "mode": "local",
+                "sshConnId": "conn-a", "listenHost": "127.0.0.1",
+                "listenPort": 8080, "targetHost": "web.example.invalid",
+                "targetPort": 80, "autoStart": false
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let summary = store
+        .import_from_with_password(&utm_path, false, None)
+        .unwrap();
+    assert_eq!(summary.added, 1);
+    assert_eq!(summary.forwards, 1);
+    let session = &store.cache.sessions[0];
+    assert_eq!(session.forwards.len(), 1);
+    assert_eq!(session.forwards[0].name, "Web");
+    assert_eq!(session.forwards[0].bind_port, 8080);
+    assert_eq!(session.forwards[0].host, "web.example.invalid");
+    assert_eq!(session.forwards[0].host_port, 80);
+
+    let _ = fs::remove_dir_all(&dir);
     remove_fixture(&store);
 }

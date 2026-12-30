@@ -4,6 +4,8 @@ mod structs;
 mod config;
 #[path = "impls/finalshell.rs"]
 mod finalshell;
+#[path = "impls/uniterm.rs"]
+mod uniterm;
 mod jump_chain;
 pub(crate) use jump_chain::draft_jump_ids;
 

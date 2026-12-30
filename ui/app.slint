@@ -1491,6 +1491,7 @@ export component AppWindow inherits Window {
         root.chmod-open ? ModalKind.permissions :
         root.tab-rename-open ? ModalKind.tab-rename :
         root.group-dialog-open ? ModalKind.group :
+        root.import-password-open ? ModalKind.import-password :
         root.batch-import-open ? ModalKind.batch-import :
         root.agent-dir-open ? ModalKind.agent-dir :
         root.dialog-open ? ModalKind.session :
@@ -1515,6 +1516,12 @@ export component AppWindow inherits Window {
     in-out property <string> ssh-import-hint;  // result text shown after import
     callback export-sessions();               // export all sessions to a file (#46)
     callback import-sessions();               // import sessions from a file (#46)
+    // Encrypted uniTerm .utm exports need the password used at export time.
+    in-out property <bool> import-password-open: false;
+    in-out property <string> import-password-text;
+    in-out property <string> import-password-error;
+    callback import-password-confirm(string /* password */);
+    callback import-password-cancel();
     in-out property <bool> batch-import-open: false;  // text batch-import dialog (#150)
     in-out property <string> batch-import-text;       // the textarea content
     callback batch-import-confirm(string /* pasted text */);
@@ -5799,6 +5806,76 @@ export component AppWindow inherits Window {
         secondary => { session-editor.submit-current(); }
         confirm => { root.hostkey-accept(); }
         cancel => { root.hostkey-reject(); }
+    }
+
+    // Password for an encrypted uniTerm .utm export.
+    if root.import-password-open : ModalLayer {
+        is-open: true;
+        is-mac: root.is-mac;
+        covered: root.active-modal != ModalKind.import-password;
+        cancel-requested => { root.import-password-cancel(); }
+        width: parent.width;
+        height: parent.height;
+        background: #000000aa;
+        dismiss-on-backdrop: true;
+        Rectangle {
+            width: 380px;
+            height: import-pw-card.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Theme.popup-bg;
+            border-radius: Theme.radius-lg;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000080;
+            TouchArea {}   // swallow clicks inside the card
+            import-pw-card := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                Text {
+                    text: root.lang-en ? "uniTerm export password" : "uniTerm 导出密码";
+                    color: Theme.text-primary;
+                    font-size: Theme.fs-xl;
+                    font-weight: 600;
+                }
+                Text {
+                    text: root.lang-en
+                        ? "This encrypted .utm export needs the password that was set when exporting it."
+                        : "这个加密的 .utm 导出文件需要输入导出时设置的密码。";
+                    color: Theme.text-secondary;
+                    font-size: Theme.fs-sm;
+                    wrap: word-wrap;
+                }
+                LabeledInput {
+                    label: root.lang-en ? "Export password" : "导出密码";
+                    placeholder: "••••••••";
+                    password: true;
+                    auto-focus: true;
+                    value <=> root.import-password-text;
+                    accepted => { root.import-password-confirm(root.import-password-text); }
+                    canceled => { root.import-password-cancel(); }
+                }
+                if root.import-password-error != "" : Text {
+                    text: root.import-password-error;
+                    color: Theme.danger;
+                    font-size: Theme.fs-sm;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    GhostButton {
+                        text: @tr("Cancel");
+                        clicked => { root.import-password-cancel(); }
+                    }
+                    PrimaryButton {
+                        text: root.lang-en ? "Import" : "导入";
+                        clicked => { root.import-password-confirm(root.import-password-text); }
+                    }
+                }
+            }
+        }
     }
 
     // Batch-import connections from pasted text (#150).

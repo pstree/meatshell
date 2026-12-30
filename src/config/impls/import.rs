@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,9 @@ const MAX_IMPORT_BYTES: usize = 16 * 1024 * 1024;
 pub struct ImportSummary {
     pub added: usize,
     pub skipped: usize,
+    /// SSH port forwards imported along with the added sessions.
+    #[serde(default)]
+    pub forwards: usize,
 }
 
 #[derive(Deserialize)]
@@ -80,16 +83,79 @@ fn read_import(path: &Path) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("import file must be UTF-8 JSON"))
 }
 
+fn uniterm_external_tunnels(path: &Path) -> Vec<super::super::uniterm::UnitermTunnel> {
+    let sibling = path
+        .parent()
+        .map(|parent| parent.join("tunnels.json"))
+        .filter(|candidate| candidate != path && candidate.is_file());
+    let default = || {
+        directories::BaseDirs::new()
+            .map(|base| base.config_dir().join("uniTerm").join("tunnels.json"))
+            .filter(|candidate| candidate != path && candidate.is_file())
+    };
+    let Some(tunnels_path): Option<PathBuf> = sibling.or_else(default) else {
+        return Vec::new();
+    };
+    match read_import(&tunnels_path)
+        .and_then(|raw| super::super::uniterm::parse_tunnels_file(&raw))
+    {
+        Ok(tunnels) => tunnels,
+        Err(error) => {
+            tracing::warn!(
+                "ignoring uniTerm tunnels file {}: {error:#}",
+                tunnels_path.display()
+            );
+            Vec::new()
+        }
+    }
+}
+
 impl ConfigStore {
-    /// Import a portable MeatShell export, native sessions.json or FinalShell
-    /// connection JSON. Global settings in native files are never imported.
-    /// Dry-run performs the same parsing/validation without saving or mutating
-    /// this store. Existing sessions are never overwritten.
+    /// Whether the file at `path` is an encrypted uniTerm export that needs an
+    /// import password before `import_from_with_password` can read it.
+    pub fn import_file_needs_password(path: &Path) -> Result<bool> {
+        super::super::uniterm::needs_password(&read_import(path)?)
+    }
+
+    /// Import a portable MeatShell export, native sessions.json, FinalShell
+    /// connection JSON or uniTerm `.utm` export. Global settings in native
+    /// files are never imported. Dry-run performs the same parsing/validation
+    /// without saving or mutating this store. Existing sessions are never
+    /// overwritten.
     pub fn import_from_preview(&mut self, path: &Path, dry_run: bool) -> Result<ImportSummary> {
-        self.import_json_preview(&read_import(path)?, dry_run)
+        self.import_from_with_password(path, dry_run, None)
+    }
+
+    pub fn import_from_with_password(
+        &mut self,
+        path: &Path,
+        dry_run: bool,
+        password: Option<&str>,
+    ) -> Result<ImportSummary> {
+        let raw = read_import(path)?;
+        self.import_json_preview_inner(&raw, dry_run, password, Some(path))
     }
 
     pub fn import_json_preview(&mut self, raw: &str, dry_run: bool) -> Result<ImportSummary> {
+        self.import_json_preview_with_password(raw, dry_run, None)
+    }
+
+    pub fn import_json_preview_with_password(
+        &mut self,
+        raw: &str,
+        dry_run: bool,
+        password: Option<&str>,
+    ) -> Result<ImportSummary> {
+        self.import_json_preview_inner(raw, dry_run, password, None)
+    }
+
+    fn import_json_preview_inner(
+        &mut self,
+        raw: &str,
+        dry_run: bool,
+        password: Option<&str>,
+        source_path: Option<&Path>,
+    ) -> Result<ImportSummary> {
         if raw.len() > MAX_IMPORT_BYTES {
             bail!("import file exceeds the 16 MiB limit");
         }
@@ -101,6 +167,7 @@ impl ConfigStore {
             )
         })?;
         let meatshell = value.get("meatshell_export").is_some() || value.get("sessions").is_some();
+        let uniterm = value.get("format").and_then(serde_json::Value::as_str) == Some("uniterm");
         let mut sessions = if meatshell {
             if let Some(version) = value.get("meatshell_export") {
                 if version.as_u64() != Some(1) {
@@ -110,6 +177,15 @@ impl ConfigStore {
             serde_json::from_value::<ImportedSessions>(value)
                 .map_err(|_| anyhow::anyhow!("invalid MeatShell session fields in import file"))?
                 .sessions
+        } else if uniterm {
+            let mut parsed = super::super::uniterm::parse_export(raw, password)?;
+            if parsed.tunnels.is_empty() {
+                if let Some(path) = source_path {
+                    parsed.tunnels = uniterm_external_tunnels(path);
+                }
+            }
+            super::super::uniterm::attach_tunnels(&mut parsed.sessions, parsed.tunnels);
+            parsed.sessions
         } else {
             // FinalShell's decoder already returns plaintext. Never reinterpret
             // a coincidental enc:* prefix in that decoded password as our format.
@@ -165,6 +241,7 @@ impl ConfigStore {
         let mut summary = ImportSummary {
             added: 0,
             skipped: 0,
+            forwards: 0,
         };
         let mut source_graph = sessions.clone();
         source_graph.extend(
@@ -220,6 +297,12 @@ impl ConfigStore {
             }
         }
 
+        summary.forwards = sessions
+            .iter()
+            .zip(&keep)
+            .filter(|(_, keep)| **keep)
+            .map(|(session, _)| session.forwards.len())
+            .sum();
         let mut candidate = ConfigStore {
             path: self.path.clone(),
             backup_dir: self.backup_dir.clone(),

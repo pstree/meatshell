@@ -51,6 +51,24 @@ mod double_click_tests {
     }
 }
 
+fn import_summary_hint(summary: crate::config::ImportSummary) -> String {
+    let mut hint = format!(
+        "{} {} / {} {}",
+        t("已导入", "imported"),
+        summary.added,
+        t("跳过重复", "skipped"),
+        summary.skipped
+    );
+    if summary.forwards > 0 {
+        hint.push_str(&format!(
+            " / {} {}",
+            t("隧道", "tunnels"),
+            summary.forwards
+        ));
+    }
+    hint
+}
+
 pub(super) fn sync_sessions_for_window(
     window: &slint::Weak<AppWindow>,
     store: &ConfigStore,
@@ -402,38 +420,105 @@ pub(super) fn wire_session_callbacks(
         });
     }
 
-    // Import sessions from a portable JSON file (issue #46).
+    // Import sessions from a portable JSON / FinalShell / uniTerm .utm file.
     {
         let weak = window.as_weak();
         let store = store.clone();
         let sessions_model = sessions_model.clone();
         let registry = registry.clone();
-        window.on_import_sessions(move || {
-            if let Some(path) = DialogOwner::of_weak(&weak)
-                .file()
-                .add_filter("JSON", &["json"])
-                .pick_file()
-            {
-                let res = store.borrow_mut().import_from(&path);
-                if let Some(w) = weak.upgrade() {
-                    let hint = match res {
-                        Ok((added, skipped)) => {
-                            sync_sessions_for_window(&weak, &store.borrow(), &sessions_model);
-                            registry.broadcast_config_changed();
-                            format!(
-                                "{} {} / {} {}",
-                                t("已导入", "imported"),
-                                added,
-                                t("跳过重复", "skipped"),
-                                skipped
-                            )
+        let pending_import = Rc::new(RefCell::new(None::<std::path::PathBuf>));
+        {
+            let weak = window.as_weak();
+            let store = store.clone();
+            let sessions_model = sessions_model.clone();
+            let registry = registry.clone();
+            let pending_import = pending_import.clone();
+            window.on_import_sessions(move || {
+                if let Some(path) = DialogOwner::of_weak(&weak)
+                    .file()
+                    .add_filter("JSON / uniTerm", &["json", "utm"])
+                    .pick_file()
+                {
+                    let needs_password = ConfigStore::import_file_needs_password(&path)
+                        .unwrap_or(false);
+                    if needs_password {
+                        *pending_import.borrow_mut() = Some(path);
+                        if let Some(w) = weak.upgrade() {
+                            w.set_import_password_text("".into());
+                            w.set_import_password_error("".into());
+                            w.set_import_password_open(true);
                         }
-                        Err(e) => format!("{}: {}", t("导入失败", "import failed"), e),
-                    };
-                    w.set_ssh_import_hint(hint.into());
+                        return;
+                    }
+                    let res = store
+                        .borrow_mut()
+                        .import_from_with_password(&path, false, None);
+                    if let Some(w) = weak.upgrade() {
+                        let hint = match res {
+                            Ok(summary) => {
+                                sync_sessions_for_window(&weak, &store.borrow(), &sessions_model);
+                                registry.broadcast_config_changed();
+                                import_summary_hint(summary)
+                            }
+                            Err(e) => format!("{}: {}", t("导入失败", "import failed"), e),
+                        };
+                        w.set_ssh_import_hint(hint.into());
+                    }
                 }
-            }
-        });
+            });
+        }
+        {
+            let weak = window.as_weak();
+            let store = store.clone();
+            let sessions_model = sessions_model.clone();
+            let registry = registry.clone();
+            let pending_import = pending_import.clone();
+            window.on_import_password_confirm(move |password: SharedString| {
+                let Some(path) = pending_import.borrow().clone() else {
+                    if let Some(w) = weak.upgrade() {
+                        w.set_import_password_open(false);
+                    }
+                    return;
+                };
+                let res = store.borrow_mut().import_from_with_password(
+                    &path,
+                    false,
+                    Some(password.as_str()),
+                );
+                match res {
+                    Ok(summary) => {
+                        pending_import.borrow_mut().take();
+                        sync_sessions_for_window(&weak, &store.borrow(), &sessions_model);
+                        registry.broadcast_config_changed();
+                        if let Some(w) = weak.upgrade() {
+                            w.set_import_password_open(false);
+                            w.set_import_password_text("".into());
+                            w.set_import_password_error("".into());
+                            w.set_ssh_import_hint(import_summary_hint(summary).into());
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(w) = weak.upgrade() {
+                            w.set_import_password_error(
+                                format!("{}: {}", t("导入失败", "import failed"), e).into(),
+                            );
+                        }
+                    }
+                }
+            });
+        }
+        {
+            let weak = window.as_weak();
+            let pending_import = pending_import.clone();
+            window.on_import_password_cancel(move || {
+                pending_import.borrow_mut().take();
+                if let Some(w) = weak.upgrade() {
+                    w.set_import_password_open(false);
+                    w.set_import_password_text("".into());
+                    w.set_import_password_error("".into());
+                }
+            });
+        }
     }
 
     // Edit -> open dialog prefilled.

@@ -48,6 +48,7 @@ use super::structs::*;
 
 #[path = "import.rs"]
 mod import;
+pub use import::ImportSummary;
 #[path = "backup.rs"]
 mod backup;
 pub(crate) use backup::*;

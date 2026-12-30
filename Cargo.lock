@@ -4414,6 +4414,7 @@ name = "meatshell"
 version = "0.8.9"
 dependencies = [
  "aes 0.8.4",
+ "aes-gcm",
  "anyhow",
  "arboard",
  "argon2 0.5.3",

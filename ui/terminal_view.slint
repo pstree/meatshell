@@ -1764,6 +1764,7 @@ export component TerminalView inherits Rectangle {
                             && event.modifiers.shift && event.text == Key.Insert) {
                         root.paste-from-clipboard();
                         ime-input.focus();
+                        accept
                     // ── macOS ⌘ cursor jumps ───────────────────────────────
                     // ⌘←/⌘→ are the line-start / line-end gesture. Send Home
                     // and End themselves and let Rust encode them from the
